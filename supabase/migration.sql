@@ -6,6 +6,7 @@
 -- Also ensure the anon key can access the schema via the grants below.
 
 CREATE SCHEMA IF NOT EXISTS rental_mobil;
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 -- ============ TABLES ============
 CREATE TABLE IF NOT EXISTS rental_mobil.cars (
@@ -56,6 +57,17 @@ CREATE TABLE IF NOT EXISTS rental_mobil.booking_schedules (
   CONSTRAINT chk_schedule_window CHECK (end_at = start_at + interval '12 hours'),
   CONSTRAINT chk_schedule_buffer CHECK (buffer_end_at = end_at + interval '1 hour')
 );
+
+-- Race-condition safety: prevents concurrent double-booking for same car+active window.
+ALTER TABLE rental_mobil.booking_schedules
+  DROP CONSTRAINT IF EXISTS booking_schedules_no_overlap;
+ALTER TABLE rental_mobil.booking_schedules
+  ADD CONSTRAINT booking_schedules_no_overlap
+  EXCLUDE USING gist (
+    car_id WITH =,
+    tstzrange(start_at, buffer_end_at, '[)') WITH &&
+  )
+  WHERE (session_status IN ('SCHEDULED','ON_GOING'));
 
 -- Helpful indexes for availability checks / dashboards
 CREATE INDEX IF NOT EXISTS idx_schedules_car_time

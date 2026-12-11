@@ -177,12 +177,26 @@ export default function CustomerBooking() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
+  function validateCustomerInput(): string | null {
+    const name = customerName.trim()
+    const phone = customerPhone.trim()
+    if (name.length < 2 || name.length > 100) return 'Nama lengkap harus 2-100 karakter.'
+    if (!/^[0-9+()\-\s]{9,20}$/.test(phone)) return 'Nomor WhatsApp tidak valid.'
+    if (drafts.length === 0 || drafts.length > 31) return 'Jumlah sesi tidak valid.'
+    for (const [i, d] of drafts.entries()) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d.date)) return `Tanggal sesi  tidak valid.`;
+      if (!/^\d{2}:\d{2}$/.test(d.pickupTime)) return `Jam jemput sesi  tidak valid.`;
+      if (d.pickupLocation.trim().length < 3 || d.pickupLocation.trim().length > 300) return `Alamat jemput sesi  harus 3-300 karakter.`;
+      if ((d.notes || '').length > 500 || notes.length > 500) return 'Catatan terlalu panjang (maks 500 karakter).'
+    }
+    return null
+  }
+
   async function submitBooking() {
     setError(null)
     if (!selectedCar) return setError('Mobil belum dipilih.')
-    if (!customerName.trim()) return setError('Nama lengkap wajib diisi.')
-    if (!customerPhone.trim()) return setError('Nomor WhatsApp wajib diisi.')
-    if (drafts.length === 0) return setError('Jadwal kosong.')
+    const inputErr = validateCustomerInput()
+    if (inputErr) return setError(inputErr)
 
     setSubmitting(true)
     const availErr = await validateAvailability()
