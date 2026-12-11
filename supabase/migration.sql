@@ -1,4 +1,4 @@
-﻿-- RideWith / Chauffeur-Driven Car Rental Booking
+-- RideWith / Chauffeur-Driven Car Rental Booking
 -- IMPORTANT (Supabase Dashboard): After running this migration, go to
 -- Project Settings -> API -> "Exposed schemas" and ADD: rental_mobil
 -- (keep public if you use it). This is required because the app uses:

@@ -1,4 +1,4 @@
-﻿# RideWith — Chauffeur-Driven Car Rental Booking
+# RideWith — Chauffeur-Driven Car Rental Booking
 
 Full-stack app: React + TypeScript + Vite + Tailwind CSS + Supabase (custom schema `rental_mobil`) + Netlify-ready.
 
