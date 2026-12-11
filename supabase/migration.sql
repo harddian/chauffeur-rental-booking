@@ -259,9 +259,15 @@ INSERT INTO rental_mobil.cars (name, plate_number, capacity, luggage, flat_rate_
 ('Toyota Alphard',            'B 9001 ALP', 6, 3, 1800000, 'https://images.unsplash.com/photo-1619767886558-efdc259cde1a?auto=format&fit=crop&w=1200&q=70', true)
 ON CONFLICT (plate_number) DO NOTHING;
 
-INSERT INTO rental_mobil.drivers (name, phone, status) VALUES
-('Budi Prasetyo',   '0812-1111-2222', 'AVAILABLE'),
-('Agus Santoso',    '0813-3333-4444', 'AVAILABLE'),
-('Rudi Darmawan',   '0812-5555-6666', 'AVAILABLE')
-ON CONFLICT DO NOTHING;
+INSERT INTO rental_mobil.drivers (name, phone, status)
+SELECT v.name, v.phone, v.status
+FROM (VALUES
+  ('Budi Prasetyo',   '0812-1111-2222', 'AVAILABLE'),
+  ('Agus Santoso',    '0813-3333-4444', 'AVAILABLE'),
+  ('Rudi Darmawan',   '0812-5555-6666', 'AVAILABLE')
+) AS v(name, phone, status)
+WHERE NOT EXISTS (
+  SELECT 1 FROM rental_mobil.drivers d WHERE d.name = v.name AND d.phone = v.phone
+);
+
 
