@@ -1,0 +1,233 @@
+﻿-- RideWith / Chauffeur-Driven Car Rental Booking
+-- IMPORTANT (Supabase Dashboard): After running this migration, go to
+-- Project Settings -> API -> "Exposed schemas" and ADD: rental_mobil
+-- (keep public if you use it). This is required because the app uses:
+-- supabase client option { db: { schema: "rental_mobil" } }.
+-- Also ensure the anon key can access the schema via the grants below.
+
+CREATE SCHEMA IF NOT EXISTS rental_mobil;
+
+-- ============ TABLES ============
+CREATE TABLE IF NOT EXISTS rental_mobil.cars (
+  id              bigserial PRIMARY KEY,
+  name            text NOT NULL,
+  plate_number    text NOT NULL UNIQUE,
+  capacity        int NOT NULL DEFAULT 4,
+  luggage         int NOT NULL DEFAULT 2,
+  flat_rate_12h   numeric(12,2) NOT NULL, -- IDR per 12-hour session
+  image_url       text,
+  is_active       boolean NOT NULL DEFAULT true,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rental_mobil.drivers (
+  id          bigserial PRIMARY KEY,
+  name        text NOT NULL,
+  phone       text NOT NULL,
+  status      text NOT NULL DEFAULT 'AVAILABLE' CHECK (status IN ('AVAILABLE','OFF_DUTY','ON_TRIP')),
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rental_mobil.bookings (
+  id              bigserial PRIMARY KEY,
+  booking_code    text NOT NULL UNIQUE,
+  customer_name   text NOT NULL,
+  customer_phone  text NOT NULL,
+  total_sessions  int NOT NULL CHECK (total_sessions > 0),
+  total_amount    numeric(12,2) NOT NULL CHECK (total_amount >= 0),
+  payment_status  text NOT NULL DEFAULT 'PENDING' CHECK (payment_status IN ('PENDING','PAID','CANCELLED')),
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rental_mobil.booking_schedules (
+  id               bigserial PRIMARY KEY,
+  booking_id       bigint NOT NULL REFERENCES rental_mobil.bookings(id) ON DELETE CASCADE,
+  car_id           bigint NOT NULL REFERENCES rental_mobil.cars(id),
+  driver_id        bigint REFERENCES rental_mobil.drivers(id),
+  service_date     date NOT NULL,
+  start_at         timestamptz NOT NULL,
+  end_at           timestamptz NOT NULL,         -- start_at + 12 hours
+  buffer_end_at    timestamptz NOT NULL,         -- end_at + 1 hour (no-overlap buffer)
+  pickup_location  text NOT NULL,
+  notes            text,
+  session_status   text NOT NULL DEFAULT 'SCHEDULED'
+                   CHECK (session_status IN ('SCHEDULED','ON_GOING','COMPLETED','CANCELLED')),
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT chk_schedule_window CHECK (end_at = start_at + interval '12 hours'),
+  CONSTRAINT chk_schedule_buffer CHECK (buffer_end_at = end_at + interval '1 hour')
+);
+
+-- Helpful indexes for availability checks / dashboards
+CREATE INDEX IF NOT EXISTS idx_schedules_car_time
+  ON rental_mobil.booking_schedules (car_id, start_at, buffer_end_at);
+CREATE INDEX IF NOT EXISTS idx_schedules_driver_date
+  ON rental_mobil.booking_schedules (driver_id, service_date);
+CREATE INDEX IF NOT EXISTS idx_schedules_booking
+  ON rental_mobil.booking_schedules (booking_id);
+
+-- ============ GRANTS (schema exposure) ============
+GRANT USAGE ON SCHEMA rental_mobil TO anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA rental_mobil TO anon, authenticated, service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA rental_mobil TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA rental_mobil GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA rental_mobil GRANT USAGE, SELECT ON SEQUENCES TO anon, authenticated, service_role;
+
+-- ============ ROW LEVEL SECURITY (demo-friendly) ============
+-- NOTE: For production, tighten these policies (e.g. auth, admin role).
+ALTER TABLE rental_mobil.cars ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rental_mobil.drivers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rental_mobil.bookings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rental_mobil.booking_schedules ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "public read cars" ON rental_mobil.cars;
+CREATE POLICY "public read cars" ON rental_mobil.cars FOR SELECT TO anon, authenticated USING (true);
+
+DROP POLICY IF EXISTS "public read drivers" ON rental_mobil.drivers;
+CREATE POLICY "public read drivers" ON rental_mobil.drivers FOR SELECT TO anon, authenticated USING (true);
+
+DROP POLICY IF EXISTS "public read bookings" ON rental_mobil.bookings;
+CREATE POLICY "public read bookings" ON rental_mobil.bookings FOR SELECT TO anon, authenticated USING (true);
+DROP POLICY IF EXISTS "public insert bookings" ON rental_mobil.bookings;
+CREATE POLICY "public insert bookings" ON rental_mobil.bookings FOR INSERT TO anon, authenticated WITH CHECK (true);
+
+DROP POLICY IF EXISTS "public read schedules" ON rental_mobil.booking_schedules;
+CREATE POLICY "public read schedules" ON rental_mobil.booking_schedules FOR SELECT TO anon, authenticated USING (true);
+DROP POLICY IF EXISTS "public insert schedules" ON rental_mobil.booking_schedules;
+CREATE POLICY "public insert schedules" ON rental_mobil.booking_schedules FOR INSERT TO anon, authenticated WITH CHECK (true);
+DROP POLICY IF EXISTS "public update schedules" ON rental_mobil.booking_schedules;
+CREATE POLICY "public update schedules" ON rental_mobil.booking_schedules FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
+
+-- Admin demo (manage fleet/driver assignment). Tighten in production.
+DROP POLICY IF EXISTS "public manage cars" ON rental_mobil.cars;
+CREATE POLICY "public manage cars" ON rental_mobil.cars FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "public manage drivers" ON rental_mobil.drivers;
+CREATE POLICY "public manage drivers" ON rental_mobil.drivers FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+-- ============ AVAILABILITY CHECK (overlap + 1h buffer) ============
+-- Conflict rule (active only: SCHEDULED/ON_GOING):
+--   new_start_at < existing_buffer_end_at AND new_buffer_end_at > existing_start_at
+CREATE OR REPLACE FUNCTION rental_mobil.check_car_availability(
+  p_car_id bigint,
+  p_start_at timestamptz,
+  p_buffer_end_at timestamptz
+) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+  SELECT NOT EXISTS (
+    SELECT 1
+    FROM rental_mobil.booking_schedules s
+    WHERE s.car_id = p_car_id
+      AND s.session_status IN ('SCHEDULED','ON_GOING')
+      AND p_start_at < s.buffer_end_at
+      AND p_buffer_end_at > s.start_at
+  );
+$$;
+
+-- ============ ATOMIC CHECKOUT (booking + schedules in one transaction) ============
+-- p_schedules items: {car_id, service_date, start_at, pickup_location, notes}
+-- server computes end_at/buffer_end_at and validates availability.
+CREATE OR REPLACE FUNCTION rental_mobil.create_booking_with_schedules(
+  p_customer_name text,
+  p_customer_phone text,
+  p_schedules jsonb
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_booking rental_mobil.bookings%ROWTYPE;
+  v_item jsonb;
+  v_car_id bigint;
+  v_service_date date;
+  v_start_at timestamptz;
+  v_end_at timestamptz;
+  v_buffer_end_at timestamptz;
+  v_pickup text;
+  v_notes text;
+  v_rate numeric(12,2);
+  v_total numeric(12,2) := 0;
+  v_count int := 0;
+  v_code text;
+BEGIN
+  IF p_schedules IS NULL OR jsonb_typeof(p_schedules) <> 'array' OR jsonb_array_length(p_schedules) = 0 THEN
+    RAISE EXCEPTION 'Schedules tidak boleh kosong';
+  END IF;
+
+  v_code := 'RWC-' || to_char(now(), 'YYYYMMDD') || '-' || lpad((floor(random()*9000)+1000)::text, 4, '0');
+
+  INSERT INTO rental_mobil.bookings (booking_code, customer_name, customer_phone, total_sessions, total_amount, payment_status)
+  VALUES (v_code, trim(p_customer_name), trim(p_customer_phone), 0, 0, 'PENDING')
+  RETURNING * INTO v_booking;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_schedules)
+  LOOP
+    v_car_id := (v_item->>'car_id')::bigint;
+    v_service_date := (v_item->>'service_date')::date;
+    v_start_at := (v_item->>'start_at')::timestamptz;
+    v_pickup := coalesce(trim(v_item->>'pickup_location'), '');
+    v_notes := nullif(trim(v_item->>'notes'), '');
+
+    IF v_car_id IS NULL OR v_service_date IS NULL OR v_start_at IS NULL OR v_pickup = '' THEN
+      RAISE EXCEPTION 'Data jadwal tidak lengkap';
+    END IF;
+
+    -- lock car row to serialize availability checks per car
+    SELECT flat_rate_12h INTO v_rate FROM rental_mobil.cars WHERE id = v_car_id AND is_active = true FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Mobil tidak ditemukan / tidak aktif';
+    END IF;
+
+    v_end_at := v_start_at + interval '12 hours';
+    v_buffer_end_at := v_end_at + interval '1 hour';
+
+    -- overlap validation (includes 1-hour buffer)
+    IF EXISTS (
+      SELECT 1 FROM rental_mobil.booking_schedules s
+      WHERE s.car_id = v_car_id
+        AND s.session_status IN ('SCHEDULED','ON_GOING')
+        AND v_start_at < s.buffer_end_at
+        AND v_buffer_end_at > s.start_at
+    ) THEN
+      RAISE EXCEPTION 'Jadwal bentrok untuk mobil % pada %', v_car_id, v_start_at;
+    END IF;
+
+    INSERT INTO rental_mobil.booking_schedules (
+      booking_id, car_id, service_date, start_at, end_at, buffer_end_at, pickup_location, notes, session_status
+    ) VALUES (
+      v_booking.id, v_car_id, v_service_date, v_start_at, v_end_at, v_buffer_end_at, v_pickup, v_notes, 'SCHEDULED'
+    );
+
+    v_total := v_total + v_rate;
+    v_count := v_count + 1;
+  END LOOP;
+
+  UPDATE rental_mobil.bookings
+  SET total_sessions = v_count, total_amount = v_total
+  WHERE id = v_booking.id
+  RETURNING * INTO v_booking;
+
+  RETURN jsonb_build_object(
+    'booking_id', v_booking.id,
+    'booking_code', v_booking.booking_code,
+    'total_sessions', v_booking.total_sessions,
+    'total_amount', v_booking.total_amount,
+    'payment_status', v_booking.payment_status
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION rental_mobil.check_car_availability(bigint, timestamptz, timestamptz) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION rental_mobil.create_booking_with_schedules(text, text, jsonb) TO anon, authenticated, service_role;
+
+-- ============ SEED DATA (for quick testing) ============
+INSERT INTO rental_mobil.cars (name, plate_number, capacity, luggage, flat_rate_12h, image_url, is_active) VALUES
+('Toyota Kijang Innova Zenix', 'B 1234 UZH', 6, 2, 650000, 'https://images.unsplash.com/photo-1542362567-b07e54358753?auto=format&fit=crop&w=1200&q=70', true),
+('Toyota Avanza',             'B 5678 KLM', 6, 2, 500000, 'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1200&q=70', true),
+('Toyota HiAce Commuter',     'B 7788 RWC', 10, 4, 1100000, 'https://images.unsplash.com/photo-1541899481282-d53bffe3c35d?auto=format&fit=crop&w=1200&q=70', true),
+('Toyota Alphard',            'B 9001 ALP', 6, 3, 1800000, 'https://images.unsplash.com/photo-1619767886558-efdc259cde1a?auto=format&fit=crop&w=1200&q=70', true)
+ON CONFLICT (plate_number) DO NOTHING;
+
+INSERT INTO rental_mobil.drivers (name, phone, status) VALUES
+('Budi Prasetyo',   '0812-1111-2222', 'AVAILABLE'),
+('Agus Santoso',    '0813-3333-4444', 'AVAILABLE'),
+('Rudi Darmawan',   '0812-5555-6666', 'AVAILABLE')
+ON CONFLICT DO NOTHING;
