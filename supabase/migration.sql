@@ -1,4 +1,4 @@
--- RideWith / Chauffeur-Driven Car Rental Booking
+﻿-- RideWith / Chauffeur-Driven Car Rental Booking
 -- IMPORTANT (Supabase Dashboard): After running this migration, go to
 -- Project Settings -> API -> "Exposed schemas" and ADD: rental_mobil
 -- (keep public if you use it). This is required because the app uses:
@@ -147,24 +147,43 @@ DECLARE
   v_total numeric(12,2) := 0;
   v_count int := 0;
   v_code text;
+  v_len int;
+  v_i int;
+  v_j int;
+  v_i_car bigint; v_j_car bigint;
+  v_i_start timestamptz; v_i_buf timestamptz;
+  v_j_start timestamptz; v_j_buf timestamptz;
 BEGIN
   IF p_schedules IS NULL OR jsonb_typeof(p_schedules) <> 'array' OR jsonb_array_length(p_schedules) = 0 THEN
     RAISE EXCEPTION 'Schedules tidak boleh kosong';
   END IF;
 
-  v_code := 'RWC-' || to_char(now(), 'YYYYMMDD') || '-' || lpad((floor(random()*9000)+1000)::text, 4, '0');
+  v_len := jsonb_array_length(p_schedules);
 
-  INSERT INTO rental_mobil.bookings (booking_code, customer_name, customer_phone, total_sessions, total_amount, payment_status)
-  VALUES (v_code, trim(p_customer_name), trim(p_customer_phone), 0, 0, 'PENDING')
-  RETURNING * INTO v_booking;
+  -- Intra-payload overlap check (same car, overlapping 12h+1h buffer within the same request)
+  FOR v_i IN 0 .. v_len - 2 LOOP
+    v_i_car := ((p_schedules->v_i)->>'car_id')::bigint;
+    v_i_start := ((p_schedules->v_i)->>'start_at')::timestamptz;
+    v_i_buf := v_i_start + interval '13 hours';
+    FOR v_j IN v_i + 1 .. v_len - 1 LOOP
+      v_j_car := ((p_schedules->v_j)->>'car_id')::bigint;
+      IF v_j_car = v_i_car THEN
+        v_j_start := ((p_schedules->v_j)->>'start_at')::timestamptz;
+        v_j_buf := v_j_start + interval '13 hours';
+        IF v_i_start < v_j_buf AND v_i_buf > v_j_start THEN
+          RAISE EXCEPTION 'Jadwal bentrok antar sesi untuk mobil yang sama pada %', v_i_start;
+        END IF;
+      END IF;
+    END LOOP;
+  END LOOP;
 
+  -- Pass 1: validate + lock cars + compute totals (no booking insert yet, so we don't violate CHECKs)
   FOR v_item IN SELECT * FROM jsonb_array_elements(p_schedules)
   LOOP
     v_car_id := (v_item->>'car_id')::bigint;
     v_service_date := (v_item->>'service_date')::date;
     v_start_at := (v_item->>'start_at')::timestamptz;
     v_pickup := coalesce(trim(v_item->>'pickup_location'), '');
-    v_notes := nullif(trim(v_item->>'notes'), '');
 
     IF v_car_id IS NULL OR v_service_date IS NULL OR v_start_at IS NULL OR v_pickup = '' THEN
       RAISE EXCEPTION 'Data jadwal tidak lengkap';
@@ -179,7 +198,7 @@ BEGIN
     v_end_at := v_start_at + interval '12 hours';
     v_buffer_end_at := v_end_at + interval '1 hour';
 
-    -- overlap validation (includes 1-hour buffer)
+    -- overlap validation (includes 1-hour buffer) against existing active schedules
     IF EXISTS (
       SELECT 1 FROM rental_mobil.booking_schedules s
       WHERE s.car_id = v_car_id
@@ -190,20 +209,34 @@ BEGIN
       RAISE EXCEPTION 'Jadwal bentrok untuk mobil % pada %', v_car_id, v_start_at;
     END IF;
 
+    v_total := v_total + v_rate;
+    v_count := v_count + 1;
+  END LOOP;
+
+  v_code := 'RWC-' || to_char(now(), 'YYYYMMDD') || '-' || lpad((floor(random()*9000)+1000)::text, 4, '0');
+
+  -- Insert booking with FINAL totals (satisfies bookings_total_sessions_check > 0)
+  INSERT INTO rental_mobil.bookings (booking_code, customer_name, customer_phone, total_sessions, total_amount, payment_status)
+  VALUES (v_code, trim(p_customer_name), trim(p_customer_phone), v_count, v_total, 'PENDING')
+  RETURNING * INTO v_booking;
+
+  -- Pass 2: insert schedules
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_schedules)
+  LOOP
+    v_car_id := (v_item->>'car_id')::bigint;
+    v_service_date := (v_item->>'service_date')::date;
+    v_start_at := (v_item->>'start_at')::timestamptz;
+    v_pickup := coalesce(trim(v_item->>'pickup_location'), '');
+    v_notes := nullif(trim(v_item->>'notes'), '');
+    v_end_at := v_start_at + interval '12 hours';
+    v_buffer_end_at := v_end_at + interval '1 hour';
+
     INSERT INTO rental_mobil.booking_schedules (
       booking_id, car_id, service_date, start_at, end_at, buffer_end_at, pickup_location, notes, session_status
     ) VALUES (
       v_booking.id, v_car_id, v_service_date, v_start_at, v_end_at, v_buffer_end_at, v_pickup, v_notes, 'SCHEDULED'
     );
-
-    v_total := v_total + v_rate;
-    v_count := v_count + 1;
   END LOOP;
-
-  UPDATE rental_mobil.bookings
-  SET total_sessions = v_count, total_amount = v_total
-  WHERE id = v_booking.id
-  RETURNING * INTO v_booking;
 
   RETURN jsonb_build_object(
     'booking_id', v_booking.id,
@@ -231,3 +264,4 @@ INSERT INTO rental_mobil.drivers (name, phone, status) VALUES
 ('Agus Santoso',    '0813-3333-4444', 'AVAILABLE'),
 ('Rudi Darmawan',   '0812-5555-6666', 'AVAILABLE')
 ON CONFLICT DO NOTHING;
+
