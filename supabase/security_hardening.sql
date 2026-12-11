@@ -279,3 +279,39 @@ END;
 ;
 
 GRANT EXECUTE ON FUNCTION rental_mobil.driver_login(text, text) TO anon, authenticated, service_role;
+
+-- 11) Driver assignments list (all assigned to this driver, not only today)
+CREATE OR REPLACE FUNCTION rental_mobil.get_driver_assignments(p_access_token uuid)
+RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = rental_mobil, public
+AS 
+  SELECT jsonb_build_object(
+    'driver', jsonb_build_object('id', d.id, 'name', d.name, 'phone', d.phone, 'status', d.status),
+    'tasks', COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+        'id', s.id,
+        'booking_id', s.booking_id,
+        'service_date', s.service_date,
+        'start_at', s.start_at,
+        'end_at', s.end_at,
+        'pickup_location', s.pickup_location,
+        'notes', s.notes,
+        'session_status', s.session_status,
+        'customer_name', b.customer_name,
+        'customer_phone', b.customer_phone,
+        'car_name', c.name,
+        'car_plate', c.plate_number
+      ) ORDER BY s.start_at DESC)
+      FROM rental_mobil.booking_schedules s
+      JOIN rental_mobil.bookings b ON b.id = s.booking_id
+      JOIN rental_mobil.cars c ON c.id = s.car_id
+      WHERE s.driver_id = d.id
+        AND s.session_status IN ('SCHEDULED','ON_GOING','COMPLETED')
+    ), '[]'::jsonb)
+  )
+  FROM rental_mobil.drivers d
+  WHERE d.access_token = p_access_token
+  LIMIT 1;
+;
+GRANT EXECUTE ON FUNCTION rental_mobil.get_driver_assignments(uuid) TO anon, authenticated, service_role;

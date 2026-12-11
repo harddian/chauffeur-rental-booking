@@ -36,6 +36,7 @@ export default function AdminDashboard() {
   const [msg, setMsg] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [newDriver, setNewDriver] = useState({ name: '', phone: '' })
+  const [newCar, setNewCar] = useState({ name:'', plate_number:'', capacity:'6', luggage:'2', flat_rate_12h:'' })
 
   const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart])
 
@@ -89,6 +90,42 @@ export default function AdminDashboard() {
     setNewDriver({ name:'', phone:'' }); setMsg('Sopir ditambahkan.'); await loadAll()
   }
 
+  async function deleteDriver(driver: Driver) {
+    if (!confirm(`Hapus sopir "${driver.name}"?`)) return
+    setErr(null); setMsg(null)
+    if (!isSupabaseConfigured()) { setErr('Konfigurasikan Supabase untuk menghapus sopir.'); return }
+    await supabase.from('booking_schedules').update({ driver_id: null }).eq('driver_id', driver.id).in('session_status', ['SCHEDULED','ON_GOING'])
+    const { error } = await supabase.from('drivers').delete().eq('id', driver.id)
+    if (error) { setErr(error.message); return }
+    setMsg('Sopir dihapus. Jadwal aktif terkait dilepas (unassigned).'); await loadAll()
+  }
+
+  async function addCar() {
+    setErr(null); setMsg(null)
+    if (!newCar.name.trim() || !newCar.plate_number.trim() || !newCar.flat_rate_12h) { setErr('Nama, plat, dan tarif 12 jam wajib diisi.'); return }
+    if (!isSupabaseConfigured()) { setErr('Konfigurasikan Supabase untuk menambah armada.'); return }
+    const payload = {
+      name: newCar.name.trim(),
+      plate_number: newCar.plate_number.trim(),
+      capacity: Number(newCar.capacity || 4),
+      luggage: Number(newCar.luggage || 2),
+      flat_rate_12h: Number(newCar.flat_rate_12h),
+      is_active: true,
+    }
+    const { error } = await supabase.from('cars').insert(payload)
+    if (error) { setErr(error.message); return }
+    setNewCar({ name:'', plate_number:'', capacity:'6', luggage:'2', flat_rate_12h:'' })
+    setMsg('Armada ditambahkan.'); await loadAll()
+  }
+
+  async function deleteCar(car: Car) {
+    if (!confirm(`Hapus armada "${car.name}" (${car.plate_number})?`)) return
+    setErr(null); setMsg(null)
+    if (!isSupabaseConfigured()) { setErr('Konfigurasikan Supabase untuk menghapus armada.'); return }
+    const { error } = await supabase.from('cars').delete().eq('id', car.id)
+    if (error) { setErr(error.message + ' (Jika mobil sudah punya jadwal, nonaktifkan saja.)'); return }
+    setMsg('Armada dihapus.'); await loadAll()
+  }
   function statusTone(s: string): 'green'|'blue'|'amber'|'slate'|'red' {
     if (s === 'SCHEDULED') return 'blue'
     if (s === 'ON_GOING') return 'amber'
@@ -196,15 +233,18 @@ export default function AdminDashboard() {
           </Card>
 
           <Card className="p-4">
-            <h3 className="mb-3 font-bold text-brand-navy">Manajemen Sopir (Cepat)</h3>
+            <h3 className="mb-3 font-bold text-brand-navy">Manajemen Sopir</h3>
             <div className="space-y-2">
               {drivers.map(d => (
-                <div key={d.id} className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2">
-                  <div>
-                    <div className="text-sm font-medium text-slate-800">{d.name}</div>
+                <div key={d.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium text-slate-800">{d.name}</div>
                     <div className="text-[11px] text-slate-500">{d.phone}</div>
                   </div>
-                  <Badge tone={d.status==='AVAILABLE'?'green':d.status==='ON_TRIP'?'amber':'slate'}>{d.status}</Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge tone={d.status==='AVAILABLE'?'green':d.status==='ON_TRIP'?'amber':'slate'}>{d.status}</Badge>
+                    <button onClick={()=>deleteDriver(d)} className="rounded-md border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50">Hapus</button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -212,19 +252,33 @@ export default function AdminDashboard() {
               <Label>Tambah Sopir</Label>
               <Input placeholder="Nama sopir" value={newDriver.name} onChange={e=>setNewDriver(v=>({...v,name:e.target.value}))} />
               <Input placeholder="Nomor HP" value={newDriver.phone} onChange={e=>setNewDriver(v=>({...v,phone:e.target.value}))} />
-              <Button variant="secondary" onClick={addDriver} className="w-full">Tambah</Button>
+              <Button variant="secondary" onClick={addDriver} className="w-full">Tambah Sopir</Button>
             </div>
           </Card>
 
           <Card className="p-4">
-            <h3 className="mb-2 font-bold text-brand-navy">Ringkasan Armada</h3>
-            <div className="space-y-2 text-sm">
+            <h3 className="mb-3 font-bold text-brand-navy">Manajemen Armada</h3>
+            <div className="space-y-2">
               {cars.map(c => (
-                <div key={c.id} className="flex items-center justify-between">
-                  <span className="text-slate-600">{c.name}</span>
-                  <span className="font-semibold tabular-nums text-slate-800">{formatIDR(Number(c.flat_rate_12h))}</span>
+                <div key={c.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium text-slate-800">{c.name}</div>
+                    <div className="text-[11px] text-slate-500">{c.plate_number} • {formatIDR(Number(c.flat_rate_12h))}/12j</div>
+                  </div>
+                  <button onClick={()=>deleteCar(c)} className="rounded-md border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50">Hapus</button>
                 </div>
               ))}
+            </div>
+            <div className="mt-4 border-t border-slate-100 pt-3 space-y-2">
+              <Label>Tambah Armada</Label>
+              <Input placeholder="Nama mobil (mis. Toyota Avanza)" value={newCar.name} onChange={e=>setNewCar(v=>({...v,name:e.target.value}))} />
+              <Input placeholder="Plat nomor" value={newCar.plate_number} onChange={e=>setNewCar(v=>({...v,plate_number:e.target.value}))} />
+              <div className="grid grid-cols-2 gap-2">
+                <Input placeholder="Kapasitas" type="number" value={newCar.capacity} onChange={e=>setNewCar(v=>({...v,capacity:e.target.value}))} />
+                <Input placeholder="Koper" type="number" value={newCar.luggage} onChange={e=>setNewCar(v=>({...v,luggage:e.target.value}))} />
+              </div>
+              <Input placeholder="Tarif flat 12 jam (angka)" type="number" value={newCar.flat_rate_12h} onChange={e=>setNewCar(v=>({...v,flat_rate_12h:e.target.value}))} />
+              <Button variant="secondary" onClick={addCar} className="w-full">Tambah Armada</Button>
             </div>
           </Card>
         </div>
