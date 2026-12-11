@@ -1,4 +1,4 @@
-﻿-- RideWith / Chauffeur-Driven Car Rental Booking
+-- RideWith / Chauffeur-Driven Car Rental Booking
 -- IMPORTANT (Supabase Dashboard): After running this migration, go to
 -- Project Settings -> API -> "Exposed schemas" and ADD: rental_mobil
 -- (keep public if you use it). This is required because the app uses:
@@ -111,7 +111,11 @@ CREATE OR REPLACE FUNCTION rental_mobil.check_car_availability(
   p_start_at timestamptz,
   p_buffer_end_at timestamptz
 ) RETURNS boolean
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = rental_mobil, public
+AS $$
   SELECT NOT EXISTS (
     SELECT 1
     FROM rental_mobil.booking_schedules s
