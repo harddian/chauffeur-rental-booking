@@ -145,19 +145,17 @@ export default function CustomerBooking() {
 
     if (!isSupabaseConfigured()) return null // demo mode: skip remote check
 
-    // remote check against existing active schedules
+    // remote check via RPC (works with hardened RLS; server checks active schedules + 1h buffer)
     for (let i = 0; i < drafts.length; i++) {
       const d = drafts[i]
       const { start_at, buffer_end_at } = calcSessionTimes(d.date, d.pickupTime)
-      const { data, error } = await supabase
-        .from('booking_schedules')
-        .select('id,start_at,buffer_end_at,session_status')
-        .eq('car_id', selectedCar.id)
-        .in('session_status', ['SCHEDULED', 'ON_GOING'])
-        .lt('start_at', buffer_end_at.toISOString())
-        .gt('buffer_end_at', start_at.toISOString())
+      const { data, error } = await supabase.rpc('check_car_availability', {
+        p_car_id: selectedCar.id,
+        p_start_at: start_at.toISOString(),
+        p_buffer_end_at: buffer_end_at.toISOString(),
+      })
       if (error) return `Gagal cek ketersediaan: ${error.message}`
-      if (data && data.length > 0) {
+      if (data === false) {
         return `Mobil tidak tersedia untuk Sesi ${i + 1} (${formatDateShort(d.date)} ${d.pickupTime}). Bentrok dengan jadwal lain (termasuk buffer 1 jam).`
       }
     }

@@ -1,178 +1,219 @@
-import { useEffect, useMemo, useState } from 'react'
-import { useParams } from 'react-router-dom'
+﻿import { useEffect, useMemo, useState } from 'react'
+import { useParams, useNavigate } from 'react-router-dom'
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
 import type { BookingSchedule, Driver } from '../types'
 import { Badge, Button, Card } from '../components/ui'
 import { formatDateLong, formatDurationMinutes, formatTime, minutesBetween, toDateStr } from '../lib/utils'
 
 export default function DriverView() {
-  const { driverId } = useParams()
-  const id = Number(driverId || 0)
+  const { token } = useParams()
+  const nav = useNavigate()
+  const [driverToken, setDriverToken] = useState((token || '').trim())
+  const [loginPhone, setLoginPhone] = useState('')
+  const [loginPin, setLoginPin] = useState('')
+  const [loginBusy, setLoginBusy] = useState(false)
   const [driver, setDriver] = useState<Driver | null>(null)
   const [tasks, setTasks] = useState<BookingSchedule[]>([])
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
   const [now, setNow] = useState(new Date())
-
   const today = toDateStr(new Date())
 
-  useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 30000)
-    return () => clearInterval(t)
-  }, [])
+  useEffect(() => { const t = setInterval(() => setNow(new Date()), 30000); return () => clearInterval(t) }, [])
+  useEffect(() => { setDriverToken((token || '').trim()) }, [token])
+
+  async function handleDriverLogin(e: React.FormEvent) {
+    e.preventDefault(); setErr(null); setMsg(null)
+    if (!isSupabaseConfigured()) { setErr('Supabase belum dikonfigurasi.'); return }
+    const phone = loginPhone.trim()
+    if (!phone) { setErr('Nomor HP wajib diisi.'); return }
+    setLoginBusy(true)
+    const { data, error } = await supabase.rpc('driver_login', { p_phone: phone, p_pin: loginPin.trim() || null })
+    setLoginBusy(false)
+    if (error) { setErr(error.message); return }
+    const res: any = data
+    if (!res?.ok || !res?.access_token) { setErr(res?.message || 'Nomor HP tidak terdaftar / PIN salah.'); return }
+    const t = String(res.access_token)
+    setDriverToken(t)
+    nav('/driver/' + t, { replace: true })
+  }
 
   async function load() {
     setLoading(true); setErr(null)
     if (!isSupabaseConfigured()) {
-      setDriver({ id: id || 1, name: 'Budi Prasetyo', phone: '0812-1111-2222', status: 'AVAILABLE' })
+      setDriver({ id: 1, name: 'Demo Driver', phone: '0812-0000-0000', status: 'AVAILABLE' } as any)
       setTasks([])
       setLoading(false)
       return
     }
-    const [dRes, tRes] = await Promise.all([
-      supabase.from('drivers').select('*').eq('id', id).maybeSingle(),
-      supabase.from('booking_schedules').select('*, bookings(*), cars(*)').eq('driver_id', id).eq('service_date', today).in('session_status', ['SCHEDULED','ON_GOING','COMPLETED']).order('start_at', { ascending: true })
-    ])
-    if (dRes.error) setErr(dRes.error.message)
-    if (tRes.error) setErr(tRes.error.message)
-    setDriver((dRes.data as Driver) || null)
-    setTasks((tRes.data as BookingSchedule[]) || [])
+    if (!driverToken) { setLoading(false); return }
+    const { data, error } = await supabase.rpc('get_driver_tasks', { p_access_token: driverToken })
+    if (error) { setErr(error.message); setTasks([]); setLoading(false); return }
+    if (!data) { setErr('Akun driver tidak ditemukan.'); setTasks([]); setLoading(false); return }
+    const payload: any = data
+    setDriver(payload.driver || null)
+    setTasks((payload.tasks || []).map((t: any) => ({
+      ...t,
+      bookings: { customer_name: t.customer_name, customer_phone: t.customer_phone },
+      cars: { name: t.car_name, plate_number: t.car_plate },
+    })))
     setLoading(false)
   }
 
-  useEffect(() => { load() /* eslint-disable-next-line */ }, [id, today])
+  useEffect(() => { load() /* eslint-disable-next-line */ }, [driverToken, today])
 
   async function updateStatus(task: BookingSchedule, next: 'ON_GOING' | 'COMPLETED') {
     setErr(null); setMsg(null)
     if (!isSupabaseConfigured()) { setMsg('Demo mode: status tidak disimpan.'); return }
-    const { error } = await supabase.from('booking_schedules').update({ session_status: next }).eq('id', task.id)
+    const { error } = await supabase.rpc('driver_update_task_status', { p_access_token: driverToken, p_schedule_id: task.id, p_new_status: next })
     if (error) { setErr(error.message); return }
-    // also update driver status best-effort
-    if (next === 'ON_GOING') await supabase.from('drivers').update({ status: 'ON_TRIP' }).eq('id', id)
-    if (next === 'COMPLETED') await supabase.from('drivers').update({ status: 'AVAILABLE' }).eq('id', id)
-    setMsg(`Status sesi diperbarui menjadi ${next}.`)
+    setMsg('Status sesi diperbarui menjadi ' + next + '.')
     await load()
   }
 
-  const active = useMemo(() => tasks.find(t => t.session_status === 'ON_GOING') || tasks.find(t => t.session_status === 'SCHEDULED') || tasks[0] || null, [tasks])
+  const active = useMemo(() => tasks.filter(t => t.session_status === 'ON_GOING')[0] || null, [tasks])
+  const completedCount = tasks.filter(t => t.session_status === 'COMPLETED').length
 
-  function remainingLabel(task: BookingSchedule) {
-    const start = new Date(task.start_at)
+  function remainingFor(task: BookingSchedule) {
     const end = new Date(task.end_at)
-    if (task.session_status === 'COMPLETED') return 'Sesi selesai'
-    if (task.session_status === 'SCHEDULED') {
-      if (now < start) return `Mulai dalam ${formatDurationMinutes(minutesBetween(now, start))}`
-      return `Sisa waktu: ${formatDurationMinutes(minutesBetween(now, end))} (dari 12 jam)`
-    }
-    // ON_GOING
-    if (now >= end) return 'Waktu 12 jam sudah habis (segera selesaikan)'
-    return `Sisa waktu: ${formatDurationMinutes(minutesBetween(now, end))} (dari 12 jam)`
-  }
-
-  function progressPct(task: BookingSchedule) {
-    const start = new Date(task.start_at).getTime()
-    const end = new Date(task.end_at).getTime()
-    const total = Math.max(1, end - start)
-    const elapsed = Math.min(total, Math.max(0, now.getTime() - start))
-    return Math.round((elapsed / total) * 100)
+    const total = 12 * 60
+    const remaining = Math.max(0, minutesBetween(now, end))
+    const elapsed = Math.max(0, Math.min(total, total - remaining))
+    const pct = Math.round((elapsed / total) * 100)
+    return { total, remaining, elapsed, pct }
   }
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-6">
-      <div className="mb-5 rounded-2xl bg-brand-navy p-6 text-white">
-        <div className="text-xs font-semibold tracking-widest text-slate-300">TUGAS HARI INI</div>
-        <h1 className="mt-2 text-2xl font-extrabold">{formatDateLong(today)}</h1>
-        <p className="mt-1 text-sm text-slate-300">Driver: <span className="font-semibold text-white">{driver?.name || `#${id}`}</span> {driver?.phone ? `? ${driver.phone}` : ''}</p>
-        <div className="mt-3 inline-flex rounded-full bg-emerald-500/20 px-3 py-1 text-xs font-medium text-emerald-200">
-          {tasks.length} sesi hari ini ? Paket 12 Jam/sesi
+    <div className="min-h-screen bg-surface">
+      <div className="bg-brand-navy px-4 py-5 text-white">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 font-bold">D</div>
+            <div>
+              <p className="text-xs text-slate-300">Driver App</p>
+              <p className="text-lg font-bold leading-tight">RideWith Driver</p>
+            </div>
+          </div>
+          <div className="text-right text-xs text-slate-300">
+            <div>{formatDateLong(today)}</div>
+            <div className="mt-0.5 font-medium text-emerald-300">{completedCount}/{tasks.length} tugas selesai</div>
+          </div>
         </div>
       </div>
 
-      {!isSupabaseConfigured() && <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"><b>Mode demo:</b> Supabase belum dikonfigurasi. Halaman ini akan menampilkan tugas setelah koneksi DB aktif.</div>}
-      {err && <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{err}</div>}
-      {msg && <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{msg}</div>}
-
-      {loading ? <div className="text-sm text-slate-500">Memuat tugas...</div> : tasks.length === 0 ? (
-        <Card className="p-8 text-center">
-          <div className="text-lg font-semibold text-brand-navy">Tidak ada tugas hari ini</div>
-          <p className="mt-2 text-sm text-slate-500">Jadwal yang ditugaskan admin untuk Anda akan muncul di sini.</p>
-        </Card>
-      ) : (
-        <div className="space-y-4">
-          {tasks.map((task) => {
-            const start = new Date(task.start_at)
-            const end = new Date(task.end_at)
-            const isActive = active?.id === task.id
-            return (
-              <Card key={task.id} className={`p-5 ${isActive ? 'ring-2 ring-emerald-400' : ''}`}>
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-semibold text-emerald-600">Sesi Booking #{task.booking_id}</div>
-                    <div className="mt-1 text-3xl font-extrabold tabular-nums text-brand-navy">{formatTime(start)}</div>
-                    <div className="text-xs text-slate-500">Jam jemput</div>
-                  </div>
-                  <Badge tone={task.session_status==='SCHEDULED'?'amber':task.session_status==='ON_GOING'?'blue':'green'}>{task.session_status}</Badge>
-                </div>
-
-                <div className="mt-4 grid grid-cols-3 gap-3 rounded-xl bg-slate-50 p-3">
-                  <div>
-                    <div className="text-[10px] text-slate-500">Mulai</div>
-                    <div className="text-base font-bold tabular-nums text-slate-800">{formatTime(start)}</div>
-                  </div>
-                  <div className="text-center">
-                    <div className="text-[10px] text-slate-500">Durasi</div>
-                    <div className="text-sm font-semibold text-emerald-700">12 Jam</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-[10px] text-slate-500">Target Selesai</div>
-                    <div className="text-base font-bold tabular-nums text-slate-800">{formatTime(end)}</div>
-                  </div>
-                </div>
-
-                <div className="mt-4 space-y-2 text-sm">
-                  <div className="flex gap-2"><span className="w-20 text-slate-500">Tamu</span><span className="font-medium text-slate-800">{task.bookings?.customer_name || '-'}</span></div>
-                  <div className="flex gap-2"><span className="w-20 text-slate-500">Jemput</span><span className="font-medium text-slate-800">{task.pickup_location}</span></div>
-                  <div className="flex gap-2"><span className="w-20 text-slate-500">Unit</span><span className="font-medium text-slate-800">{task.cars?.name} ? {task.cars?.plate_number}</span></div>
-                  {task.notes && <div className="flex gap-2"><span className="w-20 text-slate-500">Catatan</span><span className="text-slate-700">{task.notes}</span></div>}
-                </div>
-
-                <div className="mt-4">
-                  <div className="mb-1 flex items-center justify-between text-xs">
-                    <span className="text-slate-500">Progress waktu (12 jam)</span>
-                    <span className="font-medium text-slate-700 tabular-nums">{progressPct(task)}%</span>
-                  </div>
-                  <div className="h-2 rounded-full bg-slate-100">
-                    <div className="h-2 rounded-full bg-emerald-500 transition-all" style={{ width: `${progressPct(task)}%` }} />
-                  </div>
-                  <div className="mt-1 text-xs font-medium text-slate-600">{remainingLabel(task)}</div>
-                </div>
-
-                <div className="mt-4 grid grid-cols-2 gap-2">
-                  <a href={task.bookings?.customer_phone ? `https://wa.me/${task.bookings.customer_phone.replace(/[^0-9]/g,'').replace(/^0/,'62')}` : '#'} target="_blank" rel="noreferrer"
-                    className="inline-flex items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-sm font-semibold text-emerald-700 hover:bg-emerald-100">WhatsApp Tamu</a>
-                  <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(task.pickup_location)}`} target="_blank" rel="noreferrer"
-                    className="inline-flex items-center justify-center rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">Buka Google Maps</a>
-                </div>
-
-                <div className="mt-3 grid grid-cols-1 gap-2">
-                  {task.session_status === 'SCHEDULED' && (
-                    <Button variant="success" className="w-full" onClick={() => updateStatus(task, 'ON_GOING')}>Mulai Penjemputan</Button>
-                  )}
-                  {task.session_status === 'ON_GOING' && (
-                    <Button variant="primary" className="w-full bg-emerald-600 hover:bg-emerald-700" onClick={() => updateStatus(task, 'COMPLETED')}>Selesai Sesi</Button>
-                  )}
-                  {task.session_status === 'COMPLETED' && (
-                    <div className="rounded-xl bg-emerald-50 px-4 py-3 text-center text-sm font-semibold text-emerald-700 ring-1 ring-emerald-200">Sesi selesai ?</div>
-                  )}
-                </div>
-              </Card>
-            )
-          })}
+      <div className="mx-auto max-w-4xl px-4 py-6">
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Driver View</p>
+            <h1 className="mt-1 text-2xl font-extrabold text-brand-navy">Tugas Hari Ini</h1>
+            <p className="mt-1 text-sm text-slate-600">Driver: <span className="font-semibold text-slate-900">{driver?.name || (driverToken ? 'Driver' : '-')}</span> - {formatDateLong(today)}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm">Status driver: <span className="font-semibold">{driver?.status || '-'}</span></div>
+            {driverToken && <Button variant="secondary" onClick={() => { setDriverToken(''); setDriver(null); setTasks([]); setErr(null); setMsg(null); nav('/driver', { replace: true }); }}>Ganti akun</Button>}
+          </div>
         </div>
-      )}
 
-      <p className="mt-6 text-center text-xs text-slate-500">URL driver: <code>/driver/:driverId</code> (contoh: /driver/1)</p>
+        {err && <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{err}</div>}
+        {msg && <div className="mb-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</div>}
+
+        {!driverToken && isSupabaseConfigured() ? (
+          <Card className="mx-auto max-w-md p-6">
+            <h2 className="text-lg font-bold text-brand-navy">Login Driver</h2>
+            <p className="mt-1 text-sm text-slate-500">Masuk pakai nomor HP yang terdaftar. Tidak perlu link/token manual.</p>
+            <form onSubmit={handleDriverLogin} className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs font-medium text-slate-600">Nomor HP</label>
+                <input className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-navy" value={loginPhone} onChange={e => setLoginPhone(e.target.value)} placeholder="Contoh: 0812xxxx" required />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600">PIN (opsional)</label>
+                <input type="password" className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-navy" value={loginPin} onChange={e => setLoginPin(e.target.value)} placeholder="Kosongkan jika belum diset" />
+              </div>
+              <Button type="submit" disabled={loginBusy} className="w-full">{loginBusy ? 'Masuk...' : 'Masuk'}</Button>
+            </form>
+            <p className="mt-3 text-[11px] text-slate-500">Admin bisa set PIN opsional di <code>rental_mobil.drivers.login_pin</code>. Jika PIN kosong, cukup nomor HP.</p>
+          </Card>
+        ) : loading ? (
+          <Card className="p-6 text-sm text-slate-500">Memuat tugas...</Card>
+        ) : tasks.length === 0 ? (
+          <Card className="p-8 text-center">
+            <p className="text-base font-semibold text-slate-800">Belum ada tugas hari ini</p>
+            <p className="mt-1 text-sm text-slate-500">Tugas akan muncul setelah admin meng-assign jadwal ke driver ini.</p>
+            <p className="mt-3 text-xs text-slate-400">Login: <code>/driver</code> (pakai nomor HP). Link token lama tetap didukung.</p>
+          </Card>
+        ) : (
+          <div className="space-y-4">
+            {active && (() => {
+              const r = remainingFor(active)
+              return (
+                <Card className="border-emerald-200 bg-emerald-50 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-emerald-800">Sedang berjalan</p>
+                    <Badge tone="green">ON_GOING</Badge>
+                  </div>
+                  <p className="mt-1 text-sm text-slate-700">{active.cars?.name} - {active.bookings?.customer_name}</p>
+                  <div className="mt-3">
+                    <div className="flex items-center justify-between text-xs text-slate-600">
+                      <span>Sisa waktu sesi 12 jam</span>
+                      <span className="font-semibold text-slate-800">{formatDurationMinutes(r.remaining)}</span>
+                    </div>
+                    <div className="mt-2 h-2.5 overflow-hidden rounded-full bg-emerald-100">
+                      <div className="h-full rounded-full bg-emerald-500" style={{ width: `${r.pct}%` }} />
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500">Elapsed {Math.floor(r.elapsed / 60)}j {r.elapsed % 60}m dari 12j - Selesai {formatTime(new Date(active.end_at))}</p>
+                  </div>
+                </Card>
+              )
+            })()}
+
+            {tasks.map((task) => {
+              const start = new Date(task.start_at)
+              const end = new Date(task.end_at)
+              const r = remainingFor(task)
+              const isOnGoing = task.session_status === 'ON_GOING'
+              const isScheduled = task.session_status === 'SCHEDULED'
+              const isDone = task.session_status === 'COMPLETED'
+              return (
+                <Card key={task.id} className={`p-4 ${isDone ? 'opacity-80' : ''}`}>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className={`mt-0.5 flex h-9 w-9 items-center justify-center rounded-xl ${isDone ? 'bg-emerald-100 text-emerald-700' : isOnGoing ? 'bg-brand-navy text-white' : 'bg-slate-100 text-slate-600'}`}>
+                        {isDone ? 'v' : isOnGoing ? '>' : 'o'}
+                      </div>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-slate-800">{formatTime(start)} - {formatTime(end)}</p>
+                          <Badge tone={isDone ? 'green' : isOnGoing ? 'green' : 'blue'}>{task.session_status}</Badge>
+                          <span className="text-xs text-slate-500">12 jam</span>
+                        </div>
+                        <p className="mt-1 text-base font-semibold text-brand-navy">{task.bookings?.customer_name || 'Customer'} <span className="text-sm font-normal text-slate-500">- {task.bookings?.customer_phone || '-'}</span></p>
+                        <p className="mt-1 text-sm text-slate-600">{task.cars?.name} - {task.cars?.plate_number}</p>
+                        <p className="mt-1 text-sm text-slate-600">Pickup: {task.pickup_location}</p>
+                        {task.notes && <p className="mt-1 text-xs text-slate-500">Catatan: {task.notes}</p>}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <p className="text-[11px] text-slate-500">Sisa waktu</p>
+                      <p className={`text-sm font-bold ${isOnGoing ? 'text-emerald-700' : 'text-slate-700'}`}>{isDone ? 'Selesai' : isOnGoing ? formatDurationMinutes(r.remaining) : '12j 00m'}</p>
+                    </div>
+                  </div>
+
+                  {!isDone && (
+                    <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+                      {isScheduled && <Button className="!py-2" onClick={() => updateStatus(task, 'ON_GOING')}>Mulai Tugas</Button>}
+                      {isOnGoing && <Button className="!py-2 !bg-emerald-600 hover:!bg-emerald-700" onClick={() => updateStatus(task, 'COMPLETED')}>Selesaikan</Button>}
+                      <a className="inline-flex items-center rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(task.pickup_location)}`} target="_blank" rel="noreferrer">Buka Maps</a>
+                    </div>
+                  )}
+                </Card>
+              )
+            })}
+          </div>
+        )}
+      </div>
     </div>
   )
 }
+
