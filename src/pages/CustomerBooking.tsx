@@ -1,16 +1,16 @@
 import { useEffect, useMemo, useState } from 'react'
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
-import type { Car, ScheduleDraft } from '../types'
+import type { Car, ScheduleDraft, DurationHours } from '../types'
 import { Badge, Button, Card, Input, Label, Textarea } from '../components/ui'
-import { addHours, buildStartAt, calcSessionTimes, formatDateDay, formatDateLong, formatDateShort, formatIDR, formatTime, isNextDay, makeBookingCode, overlaps, toDateStr } from '../lib/utils'
+import { DURATION_OPTIONS, calcSessionTimes, durationLabel, formatDateDay, formatDateLong, formatDateShort, formatIDR, formatTime, getRateForDuration, isNextDay, makeBookingCode, overlaps, toDateStr } from '../lib/utils'
 
 type Step = 'catalog' | 'configure' | 'checkout' | 'ticket'
 
 const SEED_CARS: Car[] = [
-  { id: 1, name: 'Toyota Kijang Innova Zenix', plate_number: 'B 1234 UZH', capacity: 6, luggage: 2, flat_rate_12h: 650000, image_url: 'https://images.unsplash.com/photo-1542362567-b07e54358753?auto=format&fit=crop&w=1200&q=70', is_active: true },
-  { id: 2, name: 'Toyota Avanza', plate_number: 'B 5678 KLM', capacity: 6, luggage: 2, flat_rate_12h: 500000, image_url: 'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1200&q=70', is_active: true },
-  { id: 3, name: 'Toyota HiAce Commuter', plate_number: 'B 7788 RWC', capacity: 10, luggage: 4, flat_rate_12h: 1100000, image_url: 'https://images.unsplash.com/photo-1541899481282-d53bffe3c35d?auto=format&fit=crop&w=1200&q=70', is_active: true },
-  { id: 4, name: 'Toyota Alphard', plate_number: 'B 9001 ALP', capacity: 6, luggage: 3, flat_rate_12h: 1800000, image_url: 'https://images.unsplash.com/photo-1619767886558-efdc259cde1a?auto=format&fit=crop&w=1200&q=70', is_active: true },
+  { id: 1, name: 'Toyota Kijang Innova Zenix', plate_number: 'B 1234 UZH', capacity: 6, luggage: 2, flat_rate_12h: 650000, rate_4h: 300000, rate_6h: 400000, rate_8h: 500000, rate_10h: 600000, rate_24h: 1200000, image_url: 'https://images.unsplash.com/photo-1542362567-b07e54358753?auto=format&fit=crop&w=1200&q=70', is_active: true },
+  { id: 2, name: 'Toyota Avanza', plate_number: 'B 5678 KLM', capacity: 6, luggage: 2, flat_rate_12h: 500000, rate_4h: 250000, rate_6h: 325000, rate_8h: 400000, rate_10h: 475000, rate_24h: 900000, image_url: 'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1200&q=70', is_active: true },
+  { id: 3, name: 'Toyota HiAce Commuter', plate_number: 'B 7788 RWC', capacity: 10, luggage: 4, flat_rate_12h: 1100000, rate_4h: 550000, rate_6h: 700000, rate_8h: 850000, rate_10h: 1000000, rate_24h: 1900000, image_url: 'https://images.unsplash.com/photo-1541899481282-d53bffe3c35d?auto=format&fit=crop&w=1200&q=70', is_active: true },
+  { id: 4, name: 'Toyota Alphard', plate_number: 'B 9001 ALP', capacity: 6, luggage: 3, flat_rate_12h: 1800000, rate_4h: 900000, rate_6h: 1200000, rate_8h: 1450000, rate_10h: 1650000, rate_24h: 3200000, image_url: 'https://images.unsplash.com/photo-1619767886558-efdc259cde1a?auto=format&fit=crop&w=1200&q=70', is_active: true },
 ]
 
 function nextDays(count = 14) {
@@ -54,13 +54,22 @@ export default function CustomerBooking() {
         if (mounted) { setCars(SEED_CARS); setLoadingCars(false) }
         return
       }
-      const { data, error } = await supabase.from('cars').select('*').eq('is_active', true).order('flat_rate_12h', { ascending: true })
+      const { data, error } = await supabase.from('cars').select('*').eq('is_active', true).order('name', { ascending: true })
       if (!mounted) return
       if (error || !data || data.length === 0) {
         console.warn('Fallback to seed cars:', error?.message)
         setCars(SEED_CARS)
       } else {
-        setCars(data as Car[])
+        // normalize missing new rate columns from older DB rows
+        const normalized = (data as any[]).map((c) => ({
+          ...c,
+          rate_4h: Number(c.rate_4h ?? getRateForDuration(c, 4)),
+          rate_6h: Number(c.rate_6h ?? getRateForDuration(c, 6)),
+          rate_8h: Number(c.rate_8h ?? getRateForDuration(c, 8)),
+          rate_10h: Number(c.rate_10h ?? getRateForDuration(c, 10)),
+          rate_24h: Number(c.rate_24h ?? getRateForDuration(c, 24)),
+        })) as Car[]
+        setCars(normalized)
       }
       setLoadingCars(false)
     }
@@ -98,10 +107,11 @@ export default function CustomerBooking() {
     if (selectedDates.length === 0) { setError('Pilih minimal 1 tanggal terlebih dahulu.'); return }
     const sorted = [...selectedDates].sort()
     setSelectedCar(car)
-    setDrafts(sorted.map((date, i) => ({
+    setDrafts(sorted.map((date) => ({
       date,
       pickupTime: '08:00',
-      pickupLocation: i === 0 ? '' : (sameLocation ? '' : ''),
+      durationHours: 24 as DurationHours,
+      pickupLocation: '',
       notes: '',
     })))
     setSameLocation(true)
@@ -128,15 +138,15 @@ export default function CustomerBooking() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sameLocation])
 
-  const totalAmount = (selectedCar?.flat_rate_12h || 0) * drafts.length
+  const totalAmount = drafts.reduce((sum, d) => sum + (selectedCar ? getRateForDuration(selectedCar, d.durationHours) : 0), 0)
 
   async function validateAvailability(): Promise<string | null> {
     if (!selectedCar) return 'Mobil belum dipilih'
     // local validation: check overlap within selected drafts itself (same car)
     for (let i = 0; i < drafts.length; i++) {
-      const a = calcSessionTimes(drafts[i].date, drafts[i].pickupTime)
+      const a = calcSessionTimes(drafts[i].date, drafts[i].pickupTime, drafts[i].durationHours)
       for (let j = i + 1; j < drafts.length; j++) {
-        const b = calcSessionTimes(drafts[j].date, drafts[j].pickupTime)
+        const b = calcSessionTimes(drafts[j].date, drafts[j].pickupTime, drafts[j].durationHours)
         if (overlaps(a.start_at, a.buffer_end_at, b.start_at, b.buffer_end_at)) {
           return `Sesi ${i + 1} dan Sesi ${j + 1} bentrok (termasuk buffer 1 jam).`
         }
@@ -148,7 +158,7 @@ export default function CustomerBooking() {
     // remote check via RPC (works with hardened RLS; server checks active schedules + 1h buffer)
     for (let i = 0; i < drafts.length; i++) {
       const d = drafts[i]
-      const { start_at, buffer_end_at } = calcSessionTimes(d.date, d.pickupTime)
+      const { start_at, buffer_end_at } = calcSessionTimes(d.date, d.pickupTime, d.durationHours)
       const { data, error } = await supabase.rpc('check_car_availability', {
         p_car_id: selectedCar.id,
         p_start_at: start_at.toISOString(),
@@ -156,7 +166,7 @@ export default function CustomerBooking() {
       })
       if (error) return `Gagal cek ketersediaan: ${error.message}`
       if (data === false) {
-        return `Mobil tidak tersedia untuk Sesi ${i + 1} (${formatDateShort(d.date)} ${d.pickupTime}). Bentrok dengan jadwal lain (termasuk buffer 1 jam).`
+        return `Mobil tidak tersedia untuk Sesi ${i + 1} (${formatDateShort(d.date)} ${d.pickupTime}, ${durationLabel(d.durationHours)}). Bentrok dengan jadwal lain (termasuk buffer 1 jam).`
       }
     }
     return null
@@ -167,6 +177,7 @@ export default function CustomerBooking() {
     for (const [i, d] of drafts.entries()) {
       if (!d.pickupTime) return setError(`Jam jemput Sesi ${i + 1} wajib diisi.`)
       if (!d.pickupLocation.trim()) return setError(`Alamat jemput Sesi ${i + 1} wajib diisi.`)
+      if (![4,6,8,10,12,24].includes(d.durationHours)) return setError(`Durasi Sesi ${i + 1} tidak valid.`)
     }
     setSubmitting(true)
     const availErr = await validateAvailability()
@@ -184,9 +195,10 @@ export default function CustomerBooking() {
     if (!/^[0-9+()\-\s]{9,20}$/.test(phone)) return 'Nomor WhatsApp tidak valid.'
     if (drafts.length === 0 || drafts.length > 31) return 'Jumlah sesi tidak valid.'
     for (const [i, d] of drafts.entries()) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(d.date)) return `Tanggal sesi  tidak valid.`;
-      if (!/^\d{2}:\d{2}$/.test(d.pickupTime)) return `Jam jemput sesi  tidak valid.`;
-      if (d.pickupLocation.trim().length < 3 || d.pickupLocation.trim().length > 300) return `Alamat jemput sesi  harus 3-300 karakter.`;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d.date)) return `Tanggal sesi ${i + 1} tidak valid.`
+      if (!/^\d{2}:\d{2}$/.test(d.pickupTime)) return `Jam jemput sesi ${i + 1} tidak valid.`
+      if (![4,6,8,10,12,24].includes(d.durationHours)) return `Durasi sesi ${i + 1} tidak valid.`
+      if (d.pickupLocation.trim().length < 3 || d.pickupLocation.trim().length > 300) return `Alamat jemput sesi ${i + 1} harus 3-300 karakter.`
       if ((d.notes || '').length > 500 || notes.length > 500) return 'Catatan terlalu panjang (maks 500 karakter).'
     }
     return null
@@ -203,11 +215,12 @@ export default function CustomerBooking() {
     if (availErr) { setSubmitting(false); setError(availErr); return }
 
     const schedulesPayload = drafts.map(d => {
-      const { start_at } = calcSessionTimes(d.date, d.pickupTime)
+      const { start_at } = calcSessionTimes(d.date, d.pickupTime, d.durationHours)
       return {
         car_id: selectedCar.id,
         service_date: d.date,
         start_at: start_at.toISOString(),
+        duration_hours: d.durationHours,
         pickup_location: d.pickupLocation.trim(),
         notes: (d.notes || notes || '').trim() || null,
       }
@@ -273,7 +286,7 @@ export default function CustomerBooking() {
           <Card className="p-5">
             <div className="mb-4">
               <h2 className="text-xl font-bold text-brand-navy">Pilih Jadwal Sewa</h2>
-              <p className="text-sm text-slate-500">Paket flat <b>12 jam / sesi</b>. Bisa pilih tanggal terpisah (split schedule).</p>
+              <p className="text-sm text-slate-500">Pilih durasi per sesi: <b>4 jam, 6 jam, 8 jam, 10 jam, atau 1 hari</b>. Bisa pilih tanggal terpisah (split schedule).</p>
             </div>
             <div className="mb-4 inline-flex rounded-xl bg-slate-100 p-1">
               <button onClick={()=>onModeChange('consecutive')} className={`rounded-lg px-3 py-2 text-sm font-medium ${mode==='consecutive'?'bg-white text-brand-navy shadow':'text-slate-500'}`}>Sewa Berurutan</button>
@@ -299,12 +312,12 @@ export default function CustomerBooking() {
               {selectedDates.sort().map(d => (
                 <span key={d} className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
                   {formatDateShort(d)}
-                  <button onClick={()=>toggleDate(d)} className="ml-1 text-slate-400 hover:text-slate-700">?</button>
+                  <button onClick={()=>toggleDate(d)} className="ml-1 text-slate-400 hover:text-slate-700">×</button>
                 </span>
               ))}
             </div>
             <div className="mt-4 rounded-xl bg-emerald-50 p-3 text-xs text-emerald-800 ring-1 ring-emerald-200">
-              <b>{selectedDates.length} sesi</b> dipilih. Harga dihitung flat per sesi (12 jam) ? jumlah tanggal.
+              <b>{selectedDates.length} sesi</b> dipilih. Harga dihitung per sesi sesuai durasi yang dipilih.
             </div>
           </Card>
 
@@ -312,7 +325,7 @@ export default function CustomerBooking() {
             <div className="mb-3 flex items-end justify-between">
               <div>
                 <h2 className="text-xl font-bold text-brand-navy">Pilih Mobil</h2>
-                <p className="text-sm text-slate-500">Harga flat per sesi (sudah termasuk sopir).</p>
+                <p className="text-sm text-slate-500">Harga berbeda per durasi (sudah termasuk sopir).</p>
               </div>
             </div>
             {loadingCars ? <div className="text-sm text-slate-500">Memuat mobil...</div> : (
@@ -326,15 +339,22 @@ export default function CustomerBooking() {
                       <div className="flex items-start justify-between gap-2">
                         <div>
                           <h3 className="font-bold text-brand-navy">{car.name}</h3>
-                          <p className="text-xs text-slate-500">{car.capacity} penumpang ? {car.luggage} koper</p>
+                          <p className="text-xs text-slate-500">{car.capacity} penumpang • {car.luggage} koper</p>
                         </div>
                         <Badge tone="green">Tersedia</Badge>
                       </div>
-                      <div className="mt-3"><Badge tone="green">Include Driver ? Paket 12 Jam</Badge></div>
+                      <div className="mt-3"><Badge tone="green">Include Driver • Pilih Durasi</Badge></div>
+                      <div className="mt-3 grid grid-cols-2 gap-1.5 text-[11px] text-slate-600">
+                        <div className="rounded bg-slate-50 px-2 py-1">4 jam: <b className="text-slate-800">{formatIDR(getRateForDuration(car,4))}</b></div>
+                        <div className="rounded bg-slate-50 px-2 py-1">6 jam: <b className="text-slate-800">{formatIDR(getRateForDuration(car,6))}</b></div>
+                        <div className="rounded bg-slate-50 px-2 py-1">8 jam: <b className="text-slate-800">{formatIDR(getRateForDuration(car,8))}</b></div>
+                        <div className="rounded bg-slate-50 px-2 py-1">10 jam: <b className="text-slate-800">{formatIDR(getRateForDuration(car,10))}</b></div>
+                        <div className="col-span-2 rounded bg-emerald-50 px-2 py-1 text-emerald-800 ring-1 ring-emerald-100">1 hari (24 jam): <b>{formatIDR(getRateForDuration(car,24))}</b></div>
+                      </div>
                       <div className="mt-4 flex items-end justify-between gap-3">
                         <div>
-                          <div className="text-xl font-extrabold tabular-nums text-brand-navy">{formatIDR(Number(car.flat_rate_12h))}</div>
-                          <div className="text-[11px] text-slate-500">/ sesi (12 jam)</div>
+                          <div className="text-xs text-slate-500">Mulai dari</div>
+                          <div className="text-lg font-extrabold tabular-nums text-brand-navy">{formatIDR(getRateForDuration(car,4))}</div>
                         </div>
                         <Button onClick={() => startConfigure(car)} className="px-5 py-2.5">Pilih</Button>
                       </div>
@@ -351,10 +371,10 @@ export default function CustomerBooking() {
         <div className="grid gap-6 lg:grid-cols-[1.5fr_1fr]">
           <div className="space-y-4">
             <div className="flex items-center gap-3">
-              <button onClick={()=>setStep('catalog')} className="rounded-full border border-slate-200 bg-white px-3 py-2 text-sm hover:bg-slate-50">? Kembali</button>
+              <button onClick={()=>setStep('catalog')} className="rounded-full border border-slate-200 bg-white px-3 py-2 text-sm hover:bg-slate-50">← Kembali</button>
               <div>
                 <h2 className="text-xl font-bold text-brand-navy">Atur Jadwal Sesi (Split Schedule)</h2>
-                <p className="text-sm text-slate-500">Setiap sesi = paket flat 12 jam. Buffer 1 jam otomatis disiapkan sistem.</p>
+                <p className="text-sm text-slate-500">Pilih durasi per sesi. Buffer 1 jam otomatis disiapkan sistem setelah sesi selesai.</p>
               </div>
             </div>
 
@@ -363,18 +383,19 @@ export default function CustomerBooking() {
                 <img src={selectedCar.image_url || ''} alt={selectedCar.name} className="h-16 w-24 rounded-lg object-cover bg-slate-200" />
                 <div className="flex-1">
                   <div className="font-semibold text-brand-navy">{selectedCar.name}</div>
-                  <div className="text-xs text-slate-500">{selectedCar.capacity} penumpang ? {selectedCar.luggage} koper ? Include Driver ? 12 Jam</div>
-                  <div className="mt-1 text-sm font-bold text-brand-navy tabular-nums">{formatIDR(Number(selectedCar.flat_rate_12h))} <span className="font-normal text-slate-500">/ sesi</span></div>
+                  <div className="text-xs text-slate-500">{selectedCar.capacity} penumpang • {selectedCar.luggage} koper • Include Driver</div>
+                  <div className="mt-1 text-sm font-bold text-brand-navy tabular-nums">Harga sesuai durasi dipilih</div>
                 </div>
                 <button onClick={()=>setStep('catalog')} className="text-sm font-semibold text-emerald-600 hover:underline">Ganti</button>
               </div>
             </Card>
 
             {drafts.map((draft, idx) => {
-              const { start_at, end_at } = calcSessionTimes(draft.date, draft.pickupTime || '00:00')
+              const { start_at, end_at } = calcSessionTimes(draft.date, draft.pickupTime || '00:00', draft.durationHours)
               const nextDay = isNextDay(start_at, end_at)
+              const sessionPrice = getRateForDuration(selectedCar, draft.durationHours)
               return (
-                <Card key={draft.date} className="p-5">
+                <Card key={`${draft.date}-${idx}`} className="p-5">
                   <div className="mb-4 flex items-start justify-between gap-3">
                     <div>
                       <div className="text-xs font-semibold text-emerald-600">Sesi {idx + 1}</div>
@@ -383,10 +404,16 @@ export default function CustomerBooking() {
                     <Badge tone="slate">Split Schedule</Badge>
                   </div>
 
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid gap-4 sm:grid-cols-3">
                     <div>
                       <Label>Jam Jemput</Label>
                       <Input type="time" value={draft.pickupTime} onChange={e => updateDraft(idx, { pickupTime: e.target.value })} />
+                    </div>
+                    <div>
+                      <Label>Durasi</Label>
+                      <select value={draft.durationHours} onChange={e => updateDraft(idx, { durationHours: Number(e.target.value) as DurationHours })} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-brand-navy focus:outline-none">
+                        {DURATION_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label} - {formatIDR(getRateForDuration(selectedCar, o.value))}</option>)}
+                      </select>
                     </div>
                     <div>
                       <Label>Selesai Otomatis</Label>
@@ -397,7 +424,7 @@ export default function CustomerBooking() {
                   </div>
 
                   <div className="mt-3 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-800 ring-1 ring-emerald-100">
-                    Durasi 12 Jam ({formatTime(start_at)} - {formatTime(end_at)}{nextDay ? ' +1 hari' : ''}) ? Termasuk sopir ? Buffer 1 jam setelah selesai
+                    Durasi {durationLabel(draft.durationHours)} ({formatTime(start_at)} - {formatTime(end_at)}{nextDay ? ' +1 hari' : ''}) • Harga sesi: <b>{formatIDR(sessionPrice)}</b> • Buffer 1 jam setelah selesai
                   </div>
 
                   <div className="mt-4">
@@ -420,16 +447,20 @@ export default function CustomerBooking() {
 
           <div className="lg:sticky lg:top-20 h-fit">
             <Card className="p-5">
-              <h3 className="text-base font-bold text-brand-navy">Ringkasan Harga (Flat)</h3>
-              <p className="mt-1 text-sm text-slate-500">Tanpa biaya per jam. Satu harga per sesi 12 jam.</p>
+              <h3 className="text-base font-bold text-brand-navy">Ringkasan Harga</h3>
+              <p className="mt-1 text-sm text-slate-500">Harga dihitung per sesi sesuai durasi.</p>
               <div className="mt-4 space-y-3 border-t border-slate-100 pt-4 text-sm">
                 <div className="flex justify-between"><span className="text-slate-600">Mobil</span><span className="font-medium text-slate-800">{selectedCar.name}</span></div>
-                <div className="flex justify-between"><span className="text-slate-600">Harga / sesi</span><span className="font-medium tabular-nums">{formatIDR(Number(selectedCar.flat_rate_12h))}</span></div>
-                <div className="flex justify-between"><span className="text-slate-600">Jumlah sesi</span><span className="font-medium">{drafts.length} sesi</span></div>
+                {drafts.map((d, i) => (
+                  <div key={i} className="flex justify-between gap-3">
+                    <span className="text-slate-600">Sesi {i+1} ({durationLabel(d.durationHours)})</span>
+                    <span className="font-medium tabular-nums">{formatIDR(getRateForDuration(selectedCar, d.durationHours))}</span>
+                  </div>
+                ))}
                 <div className="border-t border-slate-100 pt-3 flex items-end justify-between">
                   <div>
-                    <div className="text-xs text-slate-500">{drafts.length} Sesi x {formatIDR(Number(selectedCar.flat_rate_12h))}</div>
-                    <div className="text-xs text-slate-400">Harga flat paket 12 jam / sesi</div>
+                    <div className="text-xs text-slate-500">{drafts.length} Sesi • Total</div>
+                    <div className="text-xs text-slate-400">Termasuk sopir • Buffer 1 jam antar blok</div>
                   </div>
                   <div className="text-2xl font-extrabold tabular-nums text-brand-navy">{formatIDR(totalAmount)}</div>
                 </div>
@@ -445,7 +476,7 @@ export default function CustomerBooking() {
         <div className="mx-auto grid max-w-5xl gap-6 lg:grid-cols-[1.1fr_0.9fr]">
           <Card className="p-5">
             <div className="mb-4 flex items-center gap-3">
-              <button onClick={()=>setStep('configure')} className="rounded-full border border-slate-200 bg-white px-3 py-2 text-sm hover:bg-slate-50">? Kembali</button>
+              <button onClick={()=>setStep('configure')} className="rounded-full border border-slate-200 bg-white px-3 py-2 text-sm hover:bg-slate-50">← Kembali</button>
               <h2 className="text-xl font-bold text-brand-navy">Checkout</h2>
             </div>
             <div className="space-y-4">
@@ -462,7 +493,7 @@ export default function CustomerBooking() {
                 <Textarea rows={3} value={notes} onChange={e=>setNotes(e.target.value)} placeholder="Contoh: tunggu di lobby, bawa papan nama" />
               </div>
               <div className="rounded-xl bg-emerald-50 p-3 text-xs text-emerald-800 ring-1 ring-emerald-200">
-                Tanpa lepas kunci. Harga sudah termasuk sopir & paket 12 jam per sesi. Penyimpanan booking bersifat atomik (booking + semua jadwal).
+                Tanpa lepas kunci. Harga sudah termasuk sopir. Durasi bisa dipilih per sesi (4/6/8/10 jam atau 1 hari). Penyimpanan booking bersifat atomik.
               </div>
               <Button onClick={submitBooking} disabled={submitting} className="w-full">{submitting ? 'Memproses...' : 'Konfirmasi Pesanan'}</Button>
             </div>
@@ -474,23 +505,23 @@ export default function CustomerBooking() {
               <img src={selectedCar.image_url || ''} className="h-14 w-20 rounded-lg object-cover bg-slate-200" />
               <div>
                 <div className="font-semibold text-brand-navy">{selectedCar.name}</div>
-                <div className="text-xs text-slate-500">Include Driver ? Paket 12 Jam / sesi</div>
+                <div className="text-xs text-slate-500">Include Driver • Durasi per sesi</div>
               </div>
             </div>
             <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
               {drafts.map((d, i) => {
-                const { start_at, end_at } = calcSessionTimes(d.date, d.pickupTime)
+                const { start_at, end_at } = calcSessionTimes(d.date, d.pickupTime, d.durationHours)
                 const nextDay = isNextDay(start_at, end_at)
                 return (
-                  <div key={d.date+i} className="flex items-center justify-between text-sm">
-                    <span className="text-slate-600">Sesi {i+1} ? {formatDateShort(d.date)}</span>
+                  <div key={d.date+i} className="flex items-center justify-between gap-3 text-sm">
+                    <span className="text-slate-600">Sesi {i+1} • {formatDateShort(d.date)} • {durationLabel(d.durationHours)}</span>
                     <span className="font-semibold tabular-nums text-slate-800">{formatTime(start_at)} - {formatTime(end_at)}{nextDay?' (+1 hari)':''}</span>
                   </div>
                 )
               })}
             </div>
             <div className="mt-4 border-t border-slate-100 pt-3 flex items-center justify-between">
-              <span className="text-sm text-slate-600">Total ({drafts.length} sesi, harga flat)</span>
+              <span className="text-sm text-slate-600">Total ({drafts.length} sesi)</span>
               <span className="text-xl font-extrabold tabular-nums text-brand-navy">{formatIDR(totalAmount)}</span>
             </div>
           </Card>
@@ -501,7 +532,7 @@ export default function CustomerBooking() {
         <div className="mx-auto max-w-3xl">
           <Card className="overflow-hidden">
             <div className="bg-emerald-500 px-6 py-8 text-center text-white">
-              <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-white/20 text-2xl">?</div>
+              <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-white/20 text-2xl">✓</div>
               <h2 className="text-2xl font-extrabold">Pesanan Dikonfirmasi</h2>
               <p className="mt-1 text-emerald-100">Kode Booking: <span className="font-semibold text-white">{bookingResult.booking_code}</span></p>
             </div>
@@ -509,7 +540,7 @@ export default function CustomerBooking() {
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
                 <div>
                   <div className="font-bold text-brand-navy">{bookingResult.car.name}</div>
-                  <div className="text-xs text-slate-500">{bookingResult.total_sessions} Sesi ? Split Schedule ? Tanpa Lepas Kunci</div>
+                  <div className="text-xs text-slate-500">{bookingResult.total_sessions} Sesi • Split Schedule • Tanpa Lepas Kunci</div>
                 </div>
                 <div className="text-right">
                   <div className="text-xs text-slate-500">Total</div>
@@ -520,14 +551,14 @@ export default function CustomerBooking() {
               <h3 className="mt-6 mb-3 text-sm font-bold text-brand-navy">Status Per Sesi</h3>
               <div className="space-y-3">
                 {bookingResult.schedules.map((d, i) => {
-                  const { start_at, end_at } = calcSessionTimes(d.date, d.pickupTime)
+                  const { start_at, end_at } = calcSessionTimes(d.date, d.pickupTime, d.durationHours)
                   const nextDay = isNextDay(start_at, end_at)
                   return (
                     <div key={i} className="rounded-xl border border-slate-200 p-4">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
-                          <div className="font-semibold text-brand-navy">Sesi {i+1} ? {formatDateLong(d.date)}</div>
-                          <div className="text-sm text-slate-600 tabular-nums">{formatTime(start_at)} - {formatTime(end_at)}{nextDay?' (+1 hari)':''} <span className="text-slate-400">(12 Jam)</span></div>
+                          <div className="font-semibold text-brand-navy">Sesi {i+1} • {formatDateLong(d.date)}</div>
+                          <div className="text-sm text-slate-600 tabular-nums">{formatTime(start_at)} - {formatTime(end_at)}{nextDay?' (+1 hari)':''} <span className="text-slate-400">({durationLabel(d.durationHours)})</span></div>
                           <div className="mt-1 text-xs text-slate-500">Jemput: {d.pickupLocation}</div>
                         </div>
                         <Badge tone={i===0?'blue':'amber'}>{i===0?'Sopir Ditugaskan':'Menunggu Penugasan'}</Badge>
@@ -536,21 +567,7 @@ export default function CustomerBooking() {
                         <div className={`flex h-9 w-9 items-center justify-center rounded-full text-xs font-bold ${i===0?'bg-brand-navy text-white':'bg-slate-200 text-slate-500'}`}>{i===0?'BP':'?'}</div>
                         <div className="flex-1">
                           <div className="text-sm font-medium text-slate-800">{i===0?'Budi Prasetyo':'Sopir akan ditugaskan'}</div>
-                          <div className="text-xs text-slate-500">{i===0?`${bookingResult.car.name} ? ${bookingResult.car.plate_number}`:'Info plat & nama sopir muncul di sini'}</div>
-                        </div>
-                      </div>
-                      <div className="mt-3">
-                        <div className="flex items-center gap-2">
-                          <span className={`h-2.5 w-2.5 rounded-full ${i===0?'bg-emerald-500':'bg-emerald-500'}`}></span>
-                          <span className={`h-1 flex-1 rounded ${i===0?'bg-emerald-500':'bg-slate-200'}`}></span>
-                          <span className={`h-2.5 w-2.5 rounded-full ${i===0?'bg-emerald-500':'bg-slate-300'}`}></span>
-                          <span className="h-1 flex-1 rounded bg-slate-200"></span>
-                          <span className="h-2.5 w-2.5 rounded-full bg-slate-300"></span>
-                        </div>
-                        <div className="mt-1 flex justify-between text-[10px] text-slate-500">
-                          <span className="text-emerald-600">Dikonfirmasi</span>
-                          <span className={i===0?'text-emerald-600':''}>Sopir Ditugaskan</span>
-                          <span>Selesai</span>
+                          <div className="text-xs text-slate-500">{i===0?`${bookingResult.car.name} • ${bookingResult.car.plate_number}`:'Info plat & nama sopir muncul di sini'}</div>
                         </div>
                       </div>
                     </div>

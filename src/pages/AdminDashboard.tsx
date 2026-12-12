@@ -1,14 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+﻿import { useEffect, useMemo, useState } from 'react'
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
 import type { BookingSchedule, Car, Driver } from '../types'
 import { Badge, Card, Button, Input, Label } from '../components/ui'
-import { addHours, formatDateShort, formatIDR, formatTime, toDateStr } from '../lib/utils'
+import { formatDateShort, formatIDR, formatTime, getRateForDuration, toDateStr, durationLabel } from '../lib/utils'
 
 const SEED_CARS: Car[] = [
-  { id: 1, name: 'Toyota Kijang Innova Zenix', plate_number: 'B 1234 UZH', capacity: 6, luggage: 2, flat_rate_12h: 650000, image_url: null, is_active: true },
-  { id: 2, name: 'Toyota Avanza', plate_number: 'B 5678 KLM', capacity: 6, luggage: 2, flat_rate_12h: 500000, image_url: null, is_active: true },
-  { id: 3, name: 'Toyota HiAce Commuter', plate_number: 'B 7788 RWC', capacity: 10, luggage: 4, flat_rate_12h: 1100000, image_url: null, is_active: true },
-  { id: 4, name: 'Toyota Alphard', plate_number: 'B 9001 ALP', capacity: 6, luggage: 3, flat_rate_12h: 1800000, image_url: null, is_active: true },
+  { id: 1, name: 'Toyota Kijang Innova Zenix', plate_number: 'B 1234 UZH', capacity: 6, luggage: 2, flat_rate_12h: 650000, rate_4h:300000, rate_6h:400000, rate_8h:500000, rate_10h:600000, rate_24h:1200000, image_url: null, is_active: true },
+  { id: 2, name: 'Toyota Avanza', plate_number: 'B 5678 KLM', capacity: 6, luggage: 2, flat_rate_12h: 500000, rate_4h:250000, rate_6h:325000, rate_8h:400000, rate_10h:475000, rate_24h:900000, image_url: null, is_active: true },
+  { id: 3, name: 'Toyota HiAce Commuter', plate_number: 'B 7788 RWC', capacity: 10, luggage: 4, flat_rate_12h: 1100000, rate_4h:550000, rate_6h:700000, rate_8h:850000, rate_10h:1000000, rate_24h:1900000, image_url: null, is_active: true },
+  { id: 4, name: 'Toyota Alphard', plate_number: 'B 9001 ALP', capacity: 6, luggage: 3, flat_rate_12h: 1800000, rate_4h:900000, rate_6h:1200000, rate_8h:1450000, rate_10h:1650000, rate_24h:3200000, image_url: null, is_active: true },
 ]
 const SEED_DRIVERS: Driver[] = [
   { id: 1, name: 'Budi Prasetyo', phone: '0812-1111-2222', status: 'AVAILABLE' },
@@ -36,7 +36,7 @@ export default function AdminDashboard() {
   const [msg, setMsg] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [newDriver, setNewDriver] = useState({ name: '', phone: '' })
-  const [newCar, setNewCar] = useState({ name:'', plate_number:'', capacity:'6', luggage:'2', flat_rate_12h:'' })
+  const [newCar, setNewCar] = useState({ name:'', plate_number:'', capacity:'6', luggage:'2', rate_4h:'', rate_6h:'', rate_8h:'', rate_10h:'', rate_24h:'' })
 
   const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart])
 
@@ -102,19 +102,23 @@ export default function AdminDashboard() {
 
   async function addCar() {
     setErr(null); setMsg(null)
-    if (!newCar.name.trim() || !newCar.plate_number.trim() || !newCar.flat_rate_12h) { setErr('Nama, plat, dan tarif 12 jam wajib diisi.'); return }
+    if (!newCar.name.trim() || !newCar.plate_number.trim() || !newCar.rate_4h || !newCar.rate_6h || !newCar.rate_8h || !newCar.rate_10h || !newCar.rate_24h) { setErr('Nama, plat, dan semua tarif durasi wajib diisi.'); return }
     if (!isSupabaseConfigured()) { setErr('Konfigurasikan Supabase untuk menambah armada.'); return }
-    const payload = {
+    const payload: any = {
       name: newCar.name.trim(),
       plate_number: newCar.plate_number.trim(),
       capacity: Number(newCar.capacity || 4),
       luggage: Number(newCar.luggage || 2),
-      flat_rate_12h: Number(newCar.flat_rate_12h),
+      rate_4h: Number(newCar.rate_4h),
+      rate_6h: Number(newCar.rate_6h),
+      rate_8h: Number(newCar.rate_8h),
+      rate_10h: Number(newCar.rate_10h),
+      rate_24h: Number(newCar.rate_24h),
       is_active: true,
     }
     const { error } = await supabase.from('cars').insert(payload)
     if (error) { setErr(error.message); return }
-    setNewCar({ name:'', plate_number:'', capacity:'6', luggage:'2', flat_rate_12h:'' })
+    setNewCar({ name:'', plate_number:'', capacity:'6', luggage:'2', rate_4h:'', rate_6h:'', rate_8h:'', rate_10h:'', rate_24h:'' })
     setMsg('Armada ditambahkan.'); await loadAll()
   }
 
@@ -186,7 +190,7 @@ export default function AdminDashboard() {
                         return (
                           <button key={s.id} onClick={()=>{ setSelected(s); setAssignDriverId(s.driver_id ? String(s.driver_id) : '') }}
                             className="mb-2 w-full rounded-lg border border-blue-200 bg-blue-50 p-2 text-left hover:bg-blue-100">
-                            <div className="text-[10px] font-bold tabular-nums text-blue-800">{formatTime(start)} - {formatTime(end)} (12j)</div>
+                            <div className="text-[10px] font-bold tabular-nums text-blue-800">{formatTime(start)} - {formatTime(end)} ({(s as any).duration_hours ? durationLabel((s as any).duration_hours) : 'durasi'})</div>
                             <div className="mt-1 truncate text-[10px] text-blue-900">{s.bookings?.customer_name || 'Customer'} ? {s.bookings?.booking_code || `#${s.booking_id}`}</div>
                             <div className={`mt-1 text-[10px] font-medium ${s.driver_id ? 'text-blue-700' : 'text-amber-700'}`}>Sopir: {s.drivers?.name || '(belum ditugaskan)'}</div>
                             <div className="mt-1"><Badge tone={statusTone(s.session_status)}>{s.session_status}</Badge></div>
@@ -214,7 +218,7 @@ export default function AdminDashboard() {
               <div className="space-y-3">
                 <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-700 ring-1 ring-slate-200">
                   <div className="font-semibold text-slate-900">{selected.cars?.name} ({selected.cars?.plate_number})</div>
-                  <div className="mt-1">{formatDateShort(selected.service_date)} ? {formatTime(new Date(selected.start_at))} - {formatTime(new Date(selected.end_at))} (12 Jam)</div>
+                  <div className="mt-1">{formatDateShort(selected.service_date)} ? {formatTime(new Date(selected.start_at))} - {formatTime(new Date(selected.end_at))} ({(selected as any).duration_hours ? durationLabel((selected as any).duration_hours) : 'durasi'})</div>
                   <div className="mt-1">Pemesan: {selected.bookings?.customer_name} ({selected.bookings?.customer_phone})</div>
                   <div className="mt-1">Jemput: {selected.pickup_location}</div>
                   <div className="mt-1">Status: <b>{selected.session_status}</b></div>
@@ -263,7 +267,7 @@ export default function AdminDashboard() {
                 <div key={c.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
                   <div className="min-w-0">
                     <div className="truncate text-sm font-medium text-slate-800">{c.name}</div>
-                    <div className="text-[11px] text-slate-500">{c.plate_number} • {formatIDR(Number(c.flat_rate_12h))}/12j</div>
+                    <div className="text-[11px] text-slate-500">{c.plate_number} â€¢ {formatIDR(Number(c.flat_rate_12h))}/12j</div>
                   </div>
                   <button onClick={()=>deleteCar(c)} className="rounded-md border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50">Hapus</button>
                 </div>
@@ -277,7 +281,13 @@ export default function AdminDashboard() {
                 <Input placeholder="Kapasitas" type="number" value={newCar.capacity} onChange={e=>setNewCar(v=>({...v,capacity:e.target.value}))} />
                 <Input placeholder="Koper" type="number" value={newCar.luggage} onChange={e=>setNewCar(v=>({...v,luggage:e.target.value}))} />
               </div>
-              <Input placeholder="Tarif flat 12 jam (angka)" type="number" value={newCar.flat_rate_12h} onChange={e=>setNewCar(v=>({...v,flat_rate_12h:e.target.value}))} />
+              <div className="grid grid-cols-2 gap-2">
+                <Input placeholder="Tarif 4 jam" type="number" value={newCar.rate_4h} onChange={e=>setNewCar(v=>({...v,rate_4h:e.target.value}))} />
+                <Input placeholder="Tarif 6 jam" type="number" value={newCar.rate_6h} onChange={e=>setNewCar(v=>({...v,rate_6h:e.target.value}))} />
+                <Input placeholder="Tarif 8 jam" type="number" value={newCar.rate_8h} onChange={e=>setNewCar(v=>({...v,rate_8h:e.target.value}))} />
+                <Input placeholder="Tarif 10 jam" type="number" value={newCar.rate_10h} onChange={e=>setNewCar(v=>({...v,rate_10h:e.target.value}))} />
+              </div>
+              <Input placeholder="Tarif 1 hari (24 jam)" type="number" value={newCar.rate_24h} onChange={e=>setNewCar(v=>({...v,rate_24h:e.target.value}))} />
               <Button variant="secondary" onClick={addCar} className="w-full">Tambah Armada</Button>
             </div>
           </Card>
@@ -286,3 +296,5 @@ export default function AdminDashboard() {
     </div>
   )
 }
+
+

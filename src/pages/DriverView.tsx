@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
 import type { BookingSchedule, Driver } from '../types'
 import { Badge, Button, Card } from '../components/ui'
-import { formatDateLong, formatDateShort, formatDurationMinutes, formatTime, minutesBetween, toDateStr } from '../lib/utils'
+import { durationLabel, formatDateLong, formatDateShort, formatDurationMinutes, formatTime, minutesBetween, toDateStr } from '../lib/utils'
 
 export default function DriverView() {
   const { token } = useParams()
@@ -87,8 +87,9 @@ export default function DriverView() {
   const list = tab === 'today' ? tasks : allTasks
 
   function remainingFor(task: BookingSchedule) {
+    const start = new Date(task.start_at)
     const end = new Date(task.end_at)
-    const total = 12 * 60
+    const total = Math.max(1, minutesBetween(start, end))
     const remaining = Math.max(0, minutesBetween(now, end))
     const elapsed = Math.max(0, Math.min(total, total - remaining))
     const pct = Math.round((elapsed / total) * 100)
@@ -174,13 +175,13 @@ export default function DriverView() {
                   <p className="mt-1 text-sm text-slate-700">{active.cars?.name} - {active.bookings?.customer_name}</p>
                   <div className="mt-3">
                     <div className="flex items-center justify-between text-xs text-slate-600">
-                      <span>Sisa waktu sesi 12 jam</span>
+                      <span>Sisa waktu sesi {durationLabel((active as any).duration_hours || Math.round(r.total/60))}</span>
                       <span className="font-semibold text-slate-800">{formatDurationMinutes(r.remaining)}</span>
                     </div>
                     <div className="mt-2 h-2.5 overflow-hidden rounded-full bg-emerald-100">
                       <div className="h-full rounded-full bg-emerald-500" style={{ width: `${r.pct}%` }} />
                     </div>
-                    <p className="mt-1 text-[11px] text-slate-500">Elapsed {Math.floor(r.elapsed / 60)}j {r.elapsed % 60}m dari 12j - Selesai {formatTime(new Date(active.end_at))}</p>
+                    <p className="mt-1 text-[11px] text-slate-500">Elapsed {Math.floor(r.elapsed / 60)}j {r.elapsed % 60}m dari {Math.round(r.total/60)}j - Selesai {formatTime(new Date(active.end_at))}</p>
                   </div>
                 </Card>
               )
@@ -205,7 +206,7 @@ export default function DriverView() {
                           {tab === 'assigned' && <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">{formatDateShort(task.service_date)}</span>}
                           <p className="text-sm font-semibold text-slate-800">{formatTime(start)} - {formatTime(end)}</p>
                           <Badge tone={isDone ? 'green' : isOnGoing ? 'green' : 'blue'}>{task.session_status}</Badge>
-                          <span className="text-xs text-slate-500">12 jam</span>
+                          <span className="text-xs text-slate-500">{durationLabel((task as any).duration_hours || Math.round(minutesBetween(start,end)/60))}</span>
                         </div>
                         <p className="mt-1 text-base font-semibold text-brand-navy">{task.bookings?.customer_name || 'Customer'} <span className="text-sm font-normal text-slate-500">- {task.bookings?.customer_phone || '-'}</span></p>
                         <p className="mt-1 text-sm text-slate-600">{task.cars?.name} - {task.cars?.plate_number}</p>
@@ -215,7 +216,7 @@ export default function DriverView() {
                     </div>
                     <div className="text-right">
                       <p className="text-[11px] text-slate-500">Sisa waktu</p>
-                      <p className={`text-sm font-bold ${isOnGoing ? 'text-emerald-700' : 'text-slate-700'}`}>{isDone ? 'Selesai' : isOnGoing ? formatDurationMinutes(r.remaining) : '12j 00m'}</p>
+                      <p className={`text-sm font-bold ${isOnGoing ? 'text-emerald-700' : 'text-slate-700'}`}>{isDone ? 'Selesai' : isOnGoing ? formatDurationMinutes(r.remaining) : formatDurationMinutes(r.total)}</p>
                     </div>
                   </div>
 

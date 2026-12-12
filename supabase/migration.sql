@@ -15,11 +15,28 @@ CREATE TABLE IF NOT EXISTS rental_mobil.cars (
   plate_number    text NOT NULL UNIQUE,
   capacity        int NOT NULL DEFAULT 4,
   luggage         int NOT NULL DEFAULT 2,
-  flat_rate_12h   numeric(12,2) NOT NULL, -- IDR per 12-hour session
+  flat_rate_12h   numeric(12,2), -- legacy (deprecated)
+  rate_4h         numeric(12,2) NOT NULL DEFAULT 0,
+  rate_6h         numeric(12,2) NOT NULL DEFAULT 0,
+  rate_8h         numeric(12,2) NOT NULL DEFAULT 0,
+  rate_10h        numeric(12,2) NOT NULL DEFAULT 0,
+  rate_24h        numeric(12,2) NOT NULL DEFAULT 0, -- 1 hari
   image_url       text,
   is_active       boolean NOT NULL DEFAULT true,
   created_at      timestamptz NOT NULL DEFAULT now()
 );
+
+-- Upgrade path for existing DBs
+ALTER TABLE rental_mobil.cars ADD COLUMN IF NOT EXISTS rate_4h numeric(12,2);
+ALTER TABLE rental_mobil.cars ADD COLUMN IF NOT EXISTS rate_6h numeric(12,2);
+ALTER TABLE rental_mobil.cars ADD COLUMN IF NOT EXISTS rate_8h numeric(12,2);
+ALTER TABLE rental_mobil.cars ADD COLUMN IF NOT EXISTS rate_10h numeric(12,2);
+ALTER TABLE rental_mobil.cars ADD COLUMN IF NOT EXISTS rate_24h numeric(12,2);
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='rental_mobil' AND table_name='cars' AND column_name='flat_rate_12h') THEN
+    ALTER TABLE rental_mobil.cars ALTER COLUMN flat_rate_12h DROP NOT NULL;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS rental_mobil.drivers (
   id          bigserial PRIMARY KEY,
@@ -46,17 +63,33 @@ CREATE TABLE IF NOT EXISTS rental_mobil.booking_schedules (
   car_id           bigint NOT NULL REFERENCES rental_mobil.cars(id),
   driver_id        bigint REFERENCES rental_mobil.drivers(id),
   service_date     date NOT NULL,
+  duration_hours   int NOT NULL DEFAULT 24 CHECK (duration_hours IN (4,6,8,10,12,24)),
   start_at         timestamptz NOT NULL,
-  end_at           timestamptz NOT NULL,         -- start_at + 12 hours
+  end_at           timestamptz NOT NULL,         -- start_at + duration_hours
   buffer_end_at    timestamptz NOT NULL,         -- end_at + 1 hour (no-overlap buffer)
   pickup_location  text NOT NULL,
   notes            text,
   session_status   text NOT NULL DEFAULT 'SCHEDULED'
                    CHECK (session_status IN ('SCHEDULED','ON_GOING','COMPLETED','CANCELLED')),
   created_at       timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT chk_schedule_window CHECK (end_at = start_at + interval '12 hours'),
+  CONSTRAINT chk_schedule_window CHECK (end_at = start_at + make_interval(hours => duration_hours)),
   CONSTRAINT chk_schedule_buffer CHECK (buffer_end_at = end_at + interval '1 hour')
 );
+
+-- Upgrade path for existing DBs
+ALTER TABLE rental_mobil.booking_schedules ADD COLUMN IF NOT EXISTS duration_hours int;
+UPDATE rental_mobil.booking_schedules
+SET duration_hours = COALESCE(duration_hours, GREATEST(1, LEAST(24, ROUND(EXTRACT(EPOCH FROM (end_at - start_at))/3600.0)::int)))
+WHERE duration_hours IS NULL;
+ALTER TABLE rental_mobil.booking_schedules ALTER COLUMN duration_hours SET DEFAULT 24;
+ALTER TABLE rental_mobil.booking_schedules ALTER COLUMN duration_hours SET NOT NULL;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'booking_schedules_duration_hours_check') THEN
+    ALTER TABLE rental_mobil.booking_schedules ADD CONSTRAINT booking_schedules_duration_hours_check CHECK (duration_hours IN (4,6,8,10,12,24));
+  END IF;
+END $$;
+ALTER TABLE rental_mobil.booking_schedules DROP CONSTRAINT IF EXISTS chk_schedule_window;
+ALTER TABLE rental_mobil.booking_schedules ADD CONSTRAINT chk_schedule_window CHECK (end_at = start_at + make_interval(hours => duration_hours));
 
 -- Race-condition safety: prevents concurrent double-booking for same car+active window.
 ALTER TABLE rental_mobil.booking_schedules
@@ -139,7 +172,7 @@ AS $$
 $$;
 
 -- ============ ATOMIC CHECKOUT (booking + schedules in one transaction) ============
--- p_schedules items: {car_id, service_date, start_at, pickup_location, notes}
+-- p_schedules items: {car_id, service_date, start_at, duration_hours, pickup_location, notes}
 -- server computes end_at/buffer_end_at and validates availability.
 CREATE OR REPLACE FUNCTION rental_mobil.create_booking_with_schedules(
   p_customer_name text,
@@ -148,6 +181,7 @@ CREATE OR REPLACE FUNCTION rental_mobil.create_booking_with_schedules(
 ) RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = rental_mobil, public
 AS $$
 DECLARE
   v_booking rental_mobil.bookings%ROWTYPE;
@@ -164,54 +198,80 @@ DECLARE
   v_count int := 0;
   v_code text;
   v_len int;
-  v_i int;
-  v_j int;
-  v_i_car bigint; v_j_car bigint;
-  v_i_start timestamptz; v_i_buf timestamptz;
-  v_j_start timestamptz; v_j_buf timestamptz;
+  v_name text;
+  v_phone text;
+  v_duration int;
+  i int;
+  j int;
 BEGIN
-  IF p_schedules IS NULL OR jsonb_typeof(p_schedules) <> 'array' OR jsonb_array_length(p_schedules) = 0 THEN
-    RAISE EXCEPTION 'Schedules tidak boleh kosong';
+  v_name := btrim(coalesce(p_customer_name,''));
+  v_phone := regexp_replace(coalesce(p_customer_phone,''), '[^0-9+]', '', 'g');
+
+  IF length(v_name) < 2 OR length(v_name) > 100 THEN
+    RAISE EXCEPTION 'Nama pelanggan tidak valid';
+  END IF;
+  IF length(regexp_replace(v_phone, '[^0-9]', '', 'g')) < 9 OR length(v_phone) > 20 THEN
+    RAISE EXCEPTION 'Nomor HP tidak valid';
+  END IF;
+  IF p_schedules IS NULL OR jsonb_typeof(p_schedules) <> 'array' THEN
+    RAISE EXCEPTION 'Payload jadwal tidak valid';
   END IF;
 
   v_len := jsonb_array_length(p_schedules);
+  IF v_len < 1 OR v_len > 31 THEN
+    RAISE EXCEPTION 'Jumlah sesi tidak valid (maks 31)';
+  END IF;
 
-  -- Intra-payload overlap check (same car, overlapping 12h+1h buffer within the same request)
-  FOR v_i IN 0 .. v_len - 2 LOOP
-    v_i_car := ((p_schedules->v_i)->>'car_id')::bigint;
-    v_i_start := ((p_schedules->v_i)->>'start_at')::timestamptz;
-    v_i_buf := v_i_start + interval '13 hours';
-    FOR v_j IN v_i + 1 .. v_len - 1 LOOP
-      v_j_car := ((p_schedules->v_j)->>'car_id')::bigint;
-      IF v_j_car = v_i_car THEN
-        v_j_start := ((p_schedules->v_j)->>'start_at')::timestamptz;
-        v_j_buf := v_j_start + interval '13 hours';
-        IF v_i_start < v_j_buf AND v_i_buf > v_j_start THEN
-          RAISE EXCEPTION 'Jadwal bentrok antar sesi untuk mobil yang sama pada %', v_i_start;
+  -- Intra-payload overlap check (same car, dynamic duration + 1h buffer)
+  FOR i IN 0 .. v_len - 2 LOOP
+    FOR j IN i + 1 .. v_len - 1 LOOP
+      IF ((p_schedules->i)->>'car_id')::bigint = ((p_schedules->j)->>'car_id')::bigint THEN
+        IF ((p_schedules->i)->>'start_at')::timestamptz < (((p_schedules->j)->>'start_at')::timestamptz + make_interval(hours => COALESCE(((p_schedules->j)->>'duration_hours')::int, 12) + 1))
+           AND (((p_schedules->i)->>'start_at')::timestamptz + make_interval(hours => COALESCE(((p_schedules->i)->>'duration_hours')::int, 12) + 1)) > ((p_schedules->j)->>'start_at')::timestamptz THEN
+          RAISE EXCEPTION 'Jadwal bentrok antar sesi untuk mobil yang sama';
         END IF;
       END IF;
     END LOOP;
   END LOOP;
 
-  -- Pass 1: validate + lock cars + compute totals (no booking insert yet, so we don't violate CHECKs)
+  -- Pass 1: validate + lock cars + compute totals (no booking insert yet)
   FOR v_item IN SELECT * FROM jsonb_array_elements(p_schedules)
   LOOP
     v_car_id := (v_item->>'car_id')::bigint;
     v_service_date := (v_item->>'service_date')::date;
     v_start_at := (v_item->>'start_at')::timestamptz;
-    v_pickup := coalesce(trim(v_item->>'pickup_location'), '');
+    v_duration := COALESCE((v_item->>'duration_hours')::int, 12);
+    v_pickup := btrim(coalesce(v_item->>'pickup_location',''));
 
-    IF v_car_id IS NULL OR v_service_date IS NULL OR v_start_at IS NULL OR v_pickup = '' THEN
+    IF v_car_id IS NULL OR v_service_date IS NULL OR v_start_at IS NULL OR length(v_pickup) < 3 THEN
       RAISE EXCEPTION 'Data jadwal tidak lengkap';
+    END IF;
+    IF length(v_pickup) > 300 THEN
+      RAISE EXCEPTION 'Alamat jemput terlalu panjang';
+    END IF;
+    IF v_duration NOT IN (4,6,8,10,24) THEN
+      RAISE EXCEPTION 'Durasi tidak valid. Pilih 4,6,8,10,12 jam atau 1 hari (24 jam).';
     END IF;
 
     -- lock car row to serialize availability checks per car
-    SELECT flat_rate_12h INTO v_rate FROM rental_mobil.cars WHERE id = v_car_id AND is_active = true FOR UPDATE;
+    SELECT CASE v_duration
+      WHEN 4 THEN COALESCE(rate_4h, flat_rate_12h)
+      WHEN 6 THEN COALESCE(rate_6h, flat_rate_12h)
+      WHEN 8 THEN COALESCE(rate_8h, flat_rate_12h)
+      WHEN 10 THEN COALESCE(rate_10h, flat_rate_12h)
+      WHEN 12 THEN COALESCE(flat_rate_12h, rate_10h)
+      WHEN 24 THEN COALESCE(rate_24h, flat_rate_12h)
+    END
+    INTO v_rate
+    FROM rental_mobil.cars WHERE id = v_car_id AND is_active = true FOR UPDATE;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Mobil tidak ditemukan / tidak aktif';
     END IF;
+    IF v_rate IS NULL OR v_rate <= 0 THEN
+      RAISE EXCEPTION 'Tarif mobil untuk durasi ini belum diatur';
+    END IF;
 
-    v_end_at := v_start_at + interval '12 hours';
+    v_end_at := v_start_at + make_interval(hours => v_duration);
     v_buffer_end_at := v_end_at + interval '1 hour';
 
     -- overlap validation (includes 1-hour buffer) against existing active schedules
@@ -222,35 +282,37 @@ BEGIN
         AND v_start_at < s.buffer_end_at
         AND v_buffer_end_at > s.start_at
     ) THEN
-      RAISE EXCEPTION 'Jadwal bentrok untuk mobil % pada %', v_car_id, v_start_at;
+      RAISE EXCEPTION 'Jadwal bentrok untuk mobil yang dipilih. Silakan pilih jam/tanggal lain.';
     END IF;
 
+    -- server-side total calculation (never trust client)
     v_total := v_total + v_rate;
     v_count := v_count + 1;
   END LOOP;
 
-  v_code := 'RWC-' || to_char(now(), 'YYYYMMDD') || '-' || lpad((floor(random()*9000)+1000)::text, 4, '0');
+  v_code := 'RWC-' || to_char(now() AT TIME ZONE 'Asia/Jakarta', 'YYYYMMDD') || '-' || lpad((floor(random()*9000)+1000)::text, 4, '0');
 
-  -- Insert booking with FINAL totals (satisfies bookings_total_sessions_check > 0)
+  -- Insert booking with FINAL totals (satisfies check constraints)
   INSERT INTO rental_mobil.bookings (booking_code, customer_name, customer_phone, total_sessions, total_amount, payment_status)
-  VALUES (v_code, trim(p_customer_name), trim(p_customer_phone), v_count, v_total, 'PENDING')
+  VALUES (v_code, v_name, v_phone, v_count, v_total, 'PENDING')
   RETURNING * INTO v_booking;
 
-  -- Pass 2: insert schedules
+  -- Pass 2: insert schedules (trigger + exclusion constraint enforce integrity/race safety)
   FOR v_item IN SELECT * FROM jsonb_array_elements(p_schedules)
   LOOP
     v_car_id := (v_item->>'car_id')::bigint;
-    v_service_date := (v_item->>'service_date')::date;
     v_start_at := (v_item->>'start_at')::timestamptz;
-    v_pickup := coalesce(trim(v_item->>'pickup_location'), '');
-    v_notes := nullif(trim(v_item->>'notes'), '');
-    v_end_at := v_start_at + interval '12 hours';
+    v_duration := COALESCE((v_item->>'duration_hours')::int, 12);
+    v_service_date := (v_start_at AT TIME ZONE 'Asia/Jakarta')::date;
+    v_pickup := btrim(coalesce(v_item->>'pickup_location',''));
+    v_notes := nullif(left(btrim(coalesce(v_item->>'notes','')), 500), '');
+    v_end_at := v_start_at + make_interval(hours => v_duration);
     v_buffer_end_at := v_end_at + interval '1 hour';
 
     INSERT INTO rental_mobil.booking_schedules (
-      booking_id, car_id, service_date, start_at, end_at, buffer_end_at, pickup_location, notes, session_status
+      booking_id, car_id, service_date, duration_hours, start_at, end_at, buffer_end_at, pickup_location, notes, session_status
     ) VALUES (
-      v_booking.id, v_car_id, v_service_date, v_start_at, v_end_at, v_buffer_end_at, v_pickup, v_notes, 'SCHEDULED'
+      v_booking.id, v_car_id, v_service_date, v_duration, v_start_at, v_end_at, v_buffer_end_at, v_pickup, v_notes, 'SCHEDULED'
     );
   END LOOP;
 
@@ -268,12 +330,18 @@ GRANT EXECUTE ON FUNCTION rental_mobil.check_car_availability(bigint, timestampt
 GRANT EXECUTE ON FUNCTION rental_mobil.create_booking_with_schedules(text, text, jsonb) TO anon, authenticated, service_role;
 
 -- ============ SEED DATA (for quick testing) ============
-INSERT INTO rental_mobil.cars (name, plate_number, capacity, luggage, flat_rate_12h, image_url, is_active) VALUES
-('Toyota Kijang Innova Zenix', 'B 1234 UZH', 6, 2, 650000, 'https://images.unsplash.com/photo-1542362567-b07e54358753?auto=format&fit=crop&w=1200&q=70', true),
-('Toyota Avanza',             'B 5678 KLM', 6, 2, 500000, 'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1200&q=70', true),
-('Toyota HiAce Commuter',     'B 7788 RWC', 10, 4, 1100000, 'https://images.unsplash.com/photo-1541899481282-d53bffe3c35d?auto=format&fit=crop&w=1200&q=70', true),
-('Toyota Alphard',            'B 9001 ALP', 6, 3, 1800000, 'https://images.unsplash.com/photo-1619767886558-efdc259cde1a?auto=format&fit=crop&w=1200&q=70', true)
-ON CONFLICT (plate_number) DO NOTHING;
+INSERT INTO rental_mobil.cars (name, plate_number, capacity, luggage, flat_rate_12h, rate_4h, rate_6h, rate_8h, rate_10h, rate_24h, image_url, is_active) VALUES
+('Toyota Kijang Innova Zenix', 'B 1234 UZH', 6, 2, 650000, 300000, 400000, 500000, 600000, 1200000, 'https://images.unsplash.com/photo-1542362567-b07e54358753?auto=format&fit=crop&w=1200&q=70', true),
+('Toyota Avanza',             'B 5678 KLM', 6, 2, 500000, 250000, 325000, 400000, 475000,  900000, 'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1200&q=70', true),
+('Toyota HiAce Commuter',     'B 7788 RWC', 10, 4,1100000, 550000, 700000, 850000,1000000, 1900000, 'https://images.unsplash.com/photo-1541899481282-d53bffe3c35d?auto=format&fit=crop&w=1200&q=70', true),
+('Toyota Alphard',            'B 9001 ALP', 6, 3, 1800000, 900000,1200000,1450000,1650000, 3200000, 'https://images.unsplash.com/photo-1619767886558-efdc259cde1a?auto=format&fit=crop&w=1200&q=70', true)
+ON CONFLICT (plate_number) DO UPDATE SET
+  rate_4h = EXCLUDED.rate_4h,
+  rate_6h = EXCLUDED.rate_6h,
+  rate_8h = EXCLUDED.rate_8h,
+  rate_10h = EXCLUDED.rate_10h,
+  rate_24h = EXCLUDED.rate_24h,
+  flat_rate_12h = EXCLUDED.flat_rate_12h;
 
 INSERT INTO rental_mobil.drivers (name, phone, status)
 SELECT v.name, v.phone, v.status

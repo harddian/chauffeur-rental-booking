@@ -1,4 +1,6 @@
-export type SessionStatus = 'SCHEDULED' | 'ON_GOING' | 'COMPLETED' | 'CANCELLED';
+﻿export type SessionStatus = 'SCHEDULED' | 'ON_GOING' | 'COMPLETED' | 'CANCELLED';
+
+export type DurationHours = 4 | 6 | 8 | 10 | 12 | 24; // 12 legacy support
 
 export interface Car {
   id: number;
@@ -6,7 +8,13 @@ export interface Car {
   plate_number: string;
   capacity: number;
   luggage: number;
-  flat_rate_12h: number;
+  // Legacy field (kept for backward compatibility with older DB rows)
+  flat_rate_12h?: number | null;
+  rate_4h: number;
+  rate_6h: number;
+  rate_8h: number;
+  rate_10h: number;
+  rate_24h: number; // 1 hari
   image_url: string | null;
   is_active: boolean;
 }
@@ -35,6 +43,7 @@ export interface BookingSchedule {
   car_id: number;
   driver_id: number | null;
   service_date: string; // YYYY-MM-DD
+  duration_hours: number;
   start_at: string;
   end_at: string;
   buffer_end_at: string;
@@ -50,6 +59,7 @@ export interface BookingSchedule {
 export interface ScheduleDraft {
   date: string; // YYYY-MM-DD
   pickupTime: string; // HH:MM
+  durationHours: DurationHours;
   pickupLocation: string;
   notes: string;
 }
