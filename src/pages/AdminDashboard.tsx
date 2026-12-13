@@ -1,8 +1,12 @@
 ﻿import { useEffect, useMemo, useState } from 'react'
+import type { FormEvent } from 'react'
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
+import { useAuth } from '../lib/auth'
 import type { BookingSchedule, Car, Driver } from '../types'
 import { Badge, Card, Button, Input, Label } from '../components/ui'
 import { formatDateShort, formatIDR, formatTime, getRateForDuration, toDateStr, durationLabel } from '../lib/utils'
+
+type AdminRow = { user_id: string; email: string | null; is_super_admin: boolean; created_at: string }
 
 const SEED_CARS: Car[] = [
   { id: 1, name: 'Toyota Kijang Innova Zenix', plate_number: 'B 1234 UZH', capacity: 6, luggage: 2, flat_rate_12h: 650000, rate_4h:300000, rate_6h:400000, rate_8h:500000, rate_10h:600000, rate_24h:1200000, image_url: null, is_active: true },
@@ -26,6 +30,7 @@ function startOfWeek(d: Date) {
 function addDays(d: Date, n: number) { const x = new Date(d); x.setDate(x.getDate()+n); return x }
 
 export default function AdminDashboard() {
+  const { isSuperAdmin } = useAuth()
   const [cars, setCars] = useState<Car[]>([])
   const [drivers, setDrivers] = useState<Driver[]>([])
   const [schedules, setSchedules] = useState<BookingSchedule[]>([])
@@ -37,6 +42,11 @@ export default function AdminDashboard() {
   const [err, setErr] = useState<string | null>(null)
   const [newDriver, setNewDriver] = useState({ name: '', phone: '' })
   const [newCar, setNewCar] = useState({ name:'', plate_number:'', capacity:'6', luggage:'2', rate_4h:'', rate_6h:'', rate_8h:'', rate_10h:'', rate_24h:'' })
+  const [admins, setAdmins] = useState<AdminRow[]>([])
+  const [newAdminEmail, setNewAdminEmail] = useState('')
+  const [adminBusy, setAdminBusy] = useState(false)
+  const [adminErr, setAdminErr] = useState<string | null>(null)
+  const [adminMsg, setAdminMsg] = useState<string | null>(null)
 
   const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart])
 
@@ -64,6 +74,35 @@ export default function AdminDashboard() {
   }
 
   useEffect(() => { loadAll() /* eslint-disable-next-line */ }, [weekStart.getTime()])
+
+  useEffect(() => {
+    if (!isSuperAdmin) { setAdmins([]); return }
+    loadAdmins()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSuperAdmin])
+
+  async function loadAdmins() {
+    if (!isSupabaseConfigured()) return
+    setAdminErr(null)
+    const { data, error } = await supabase.rpc('list_admins')
+    if (error) { setAdminErr(error.message); return }
+    setAdmins((data as AdminRow[]) || [])
+  }
+
+  async function addAdmin(e: FormEvent) {
+    e.preventDefault()
+    setAdminErr(null); setAdminMsg(null)
+    const email = newAdminEmail.trim().toLowerCase()
+    if (!email) { setAdminErr('Email wajib diisi.'); return }
+    if (!isSupabaseConfigured()) { setAdminErr('Konfigurasikan Supabase untuk menambah admin.'); return }
+    setAdminBusy(true)
+    const { error } = await supabase.rpc('add_admin', { p_email: email })
+    setAdminBusy(false)
+    if (error) { setAdminErr(error.message); return }
+    setNewAdminEmail('')
+    setAdminMsg(`${email} berhasil ditambahkan sebagai admin.`)
+    await loadAdmins()
+  }
 
   function cellSchedules(carId: number, dateStr: string) {
     return schedules.filter(s => s.car_id === carId && s.service_date === dateStr && (s.session_status === 'SCHEDULED' || s.session_status === 'ON_GOING'))
@@ -143,14 +182,14 @@ export default function AdminDashboard() {
       <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-extrabold text-brand-navy">Fleet & Driver Timeline</h1>
-          <p className="text-sm text-slate-500">Matrix jadwal mingguan (12 jam/sesi + buffer 1 jam). Klik blok untuk assign sopir per slot.</p>
+          <p className="text-sm text-slate-500">Matrix jadwal mingguan (durasi fleksibel 4-24 jam + buffer 1 jam). Klik blok untuk assign sopir per slot.</p>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="secondary" onClick={()=>setWeekStart(addDays(weekStart,-7))}>? Minggu lalu</Button>
+          <Button variant="secondary" onClick={()=>setWeekStart(addDays(weekStart,-7))}>← Minggu lalu</Button>
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700">
             {formatDateShort(toDateStr(days[0]))} - {formatDateShort(toDateStr(days[6]))}
           </div>
-          <Button variant="secondary" onClick={()=>setWeekStart(addDays(weekStart,7))}>Minggu depan ?</Button>
+          <Button variant="secondary" onClick={()=>setWeekStart(addDays(weekStart,7))}>Minggu depan →</Button>
         </div>
       </div>
 
@@ -210,7 +249,7 @@ export default function AdminDashboard() {
           <Card className="p-4">
             <div className="mb-3 flex items-center justify-between">
               <h3 className="font-bold text-brand-navy">Assign Driver</h3>
-              {selected && <button onClick={()=>setSelected(null)} className="text-slate-400 hover:text-slate-700">?</button>}
+              {selected && <button onClick={()=>setSelected(null)} className="text-slate-400 hover:text-slate-700">×</button>}
             </div>
             {!selected ? (
               <p className="text-sm text-slate-500">Klik salah satu blok jadwal di matrix untuk menugaskan sopir.</p>
@@ -267,7 +306,7 @@ export default function AdminDashboard() {
                 <div key={c.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
                   <div className="min-w-0">
                     <div className="truncate text-sm font-medium text-slate-800">{c.name}</div>
-                    <div className="text-[11px] text-slate-500">{c.plate_number} â€¢ {formatIDR(Number(c.flat_rate_12h))}/12j</div>
+                    <div className="text-[11px] text-slate-500">{c.plate_number} - mulai {formatIDR(Number(c.rate_4h ?? 0))}/4j</div>
                   </div>
                   <button onClick={()=>deleteCar(c)} className="rounded-md border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50">Hapus</button>
                 </div>
@@ -291,6 +330,43 @@ export default function AdminDashboard() {
               <Button variant="secondary" onClick={addCar} className="w-full">Tambah Armada</Button>
             </div>
           </Card>
+
+          {isSuperAdmin && (
+            <Card className="p-4">
+              <div className="mb-1 flex items-center justify-between">
+                <h3 className="font-bold text-brand-navy">Manajemen Admin</h3>
+                <Badge tone="amber">Super Admin</Badge>
+              </div>
+              <p className="mb-3 text-[11px] text-slate-500">
+                Tambahkan admin lain memakai email akun Supabase Auth yang sudah dibuat (Authentication → Users).
+              </p>
+
+              {adminErr && <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-700">{adminErr}</div>}
+              {adminMsg && <div className="mb-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-700">{adminMsg}</div>}
+
+              <div className="space-y-2">
+                {admins.length === 0 ? (
+                  <p className="text-xs text-slate-500">Belum ada data admin.</p>
+                ) : admins.map(a => (
+                  <div key={a.user_id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-medium text-slate-800">{a.email || '(tanpa email)'}</div>
+                      <div className="text-[11px] text-slate-500">Ditambahkan {new Date(a.created_at).toLocaleDateString('id-ID')}</div>
+                    </div>
+                    <Badge tone={a.is_super_admin ? 'amber' : 'blue'}>{a.is_super_admin ? 'Super' : 'Admin'}</Badge>
+                  </div>
+                ))}
+              </div>
+
+              <form onSubmit={addAdmin} className="mt-4 border-t border-slate-100 pt-3 space-y-2">
+                <Label>Tambah Admin</Label>
+                <Input type="email" placeholder="email@domain.com" value={newAdminEmail} onChange={e=>setNewAdminEmail(e.target.value)} />
+                <Button type="submit" variant="secondary" className="w-full" disabled={adminBusy}>
+                  {adminBusy ? 'Menyimpan...' : 'Tambah Admin'}
+                </Button>
+              </form>
+            </Card>
+          )}
         </div>
       </div>
     </div>

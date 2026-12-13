@@ -2,13 +2,14 @@
 import type { Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 
-type AuthCtx = { session: Session | null; loading: boolean; isAdmin: boolean; signOut: () => Promise<void> }
-const Ctx = createContext<AuthCtx>({ session: null, loading: true, isAdmin: false, signOut: async () => {} })
+type AuthCtx = { session: Session | null; loading: boolean; isAdmin: boolean; isSuperAdmin: boolean; signOut: () => Promise<void> }
+const Ctx = createContext<AuthCtx>({ session: null, loading: true, isAdmin: false, isSuperAdmin: false, signOut: async () => {} })
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null)
   const [loading, setLoading] = useState(true)
   const [isAdmin, setIsAdmin] = useState(false)
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false)
 
   useEffect(() => {
     let mounted = true
@@ -26,18 +27,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true
     async function check() {
-      if (!session?.user) { if (mounted) setIsAdmin(false); return }
+      if (!session?.user) { if (mounted) { setIsAdmin(false); setIsSuperAdmin(false) } return }
       // check admin_users table (RLS allows user to read own row)
-      const { data, error } = await supabase.from('admin_users').select('user_id').eq('user_id', session.user.id).maybeSingle()
+      const { data, error } = await supabase
+        .from('admin_users')
+        .select('user_id, is_super_admin')
+        .eq('user_id', session.user.id)
+        .maybeSingle()
       if (!mounted) return
       setIsAdmin(!error && !!data)
+      setIsSuperAdmin(!error && !!data && !!data.is_super_admin)
     }
     check()
     return () => { mounted = false }
   }, [session?.user?.id])
 
   async function signOut() { await supabase.auth.signOut() }
-  return <Ctx.Provider value={{ session, loading, isAdmin, signOut }}>{children}</Ctx.Provider>
+  return <Ctx.Provider value={{ session, loading, isAdmin, isSuperAdmin, signOut }}>{children}</Ctx.Provider>
 }
 
 export function useAuth() { return useContext(Ctx) }

@@ -60,6 +60,89 @@ $$;
 REVOKE ALL ON FUNCTION rental_mobil.is_admin() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION rental_mobil.is_admin() TO anon, authenticated, service_role;
 
+-- 2b) Super admin: only a super admin can list/add admins from the admin page.
+ALTER TABLE rental_mobil.admin_users
+  ADD COLUMN IF NOT EXISTS is_super_admin boolean NOT NULL DEFAULT false;
+
+-- Promote the intended owner account to super admin after it is registered in Supabase Auth.
+-- Run this manually (replace the email with YOUR super admin account):
+--   UPDATE rental_mobil.admin_users SET is_super_admin = true
+--   WHERE user_id = (SELECT id FROM auth.users WHERE lower(email) = lower('admin@yourdomain.com'));
+
+CREATE OR REPLACE FUNCTION rental_mobil.is_super_admin()
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = rental_mobil, public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM rental_mobil.admin_users au
+    WHERE au.user_id = auth.uid() AND au.is_super_admin = true
+  );
+$$;
+REVOKE ALL ON FUNCTION rental_mobil.is_super_admin() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rental_mobil.is_super_admin() TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION rental_mobil.list_admins()
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = rental_mobil, public
+AS $$
+BEGIN
+  IF NOT rental_mobil.is_super_admin() THEN
+    RAISE EXCEPTION 'Hanya super admin yang dapat melihat daftar admin';
+  END IF;
+  RETURN COALESCE((
+    SELECT jsonb_agg(jsonb_build_object(
+      'user_id', au.user_id,
+      'email', COALESCE(au.email, u.email),
+      'is_super_admin', au.is_super_admin,
+      'created_at', au.created_at
+    ) ORDER BY au.is_super_admin DESC, au.created_at)
+    FROM rental_mobil.admin_users au
+    LEFT JOIN auth.users u ON u.id = au.user_id
+  ), '[]'::jsonb);
+END;
+$$;
+REVOKE ALL ON FUNCTION rental_mobil.list_admins() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rental_mobil.list_admins() TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION rental_mobil.add_admin(p_email text)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = rental_mobil, public
+AS $$
+DECLARE
+  v_email text;
+  v_user auth.users%ROWTYPE;
+BEGIN
+  IF NOT rental_mobil.is_super_admin() THEN
+    RAISE EXCEPTION 'Hanya super admin yang dapat menambahkan admin';
+  END IF;
+
+  v_email := lower(btrim(coalesce(p_email, '')));
+  IF v_email !~ '^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$' THEN
+    RAISE EXCEPTION 'Format email tidak valid';
+  END IF;
+
+  SELECT * INTO v_user FROM auth.users WHERE lower(email) = v_email LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Akun % belum ada. Buat dulu di Supabase > Authentication > Users, lalu tambahkan lagi.', v_email;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM rental_mobil.admin_users WHERE user_id = v_user.id) THEN
+    RAISE EXCEPTION 'Email % sudah terdaftar sebagai admin', v_email;
+  END IF;
+
+  INSERT INTO rental_mobil.admin_users (user_id, email, is_super_admin)
+  VALUES (v_user.id, v_email, false);
+
+  RETURN jsonb_build_object('user_id', v_user.id, 'email', v_email, 'is_super_admin', false);
+END;
+$$;
+REVOKE ALL ON FUNCTION rental_mobil.add_admin(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rental_mobil.add_admin(text) TO authenticated, service_role;
+
+
 -- 3) Drop overly-permissive demo policies
 DROP POLICY IF EXISTS "public manage cars" ON rental_mobil.cars;
 DROP POLICY IF EXISTS "public manage drivers" ON rental_mobil.drivers;

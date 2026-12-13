@@ -21,6 +21,8 @@ pm run dev
 - Buat user admin di Supabase Auth, lalu daftarkan ke ental_mobil.admin_users.
 - Route /admin diproteksi login Supabase Auth + allowlist admin.
 - Route driver menggunakan token aman: /driver/:token (bukan ID berurutan) via RPC get_driver_tasks.
+- Jangan pernah commit kredensial. Hanya VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY yang boleh ada di build; SUPABASE_SERVICE_ROLE_KEY hanya untuk server-side/Netlify Functions, bukan client.
+- Repo ini publik: jangan menaruh email pribadi, nomor HP asli, token, atau data pelanggan di kode/SQL seed.
 
 ## Deploy (Netlify)
 - Build: 
